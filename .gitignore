@@ -1,0 +1,21 @@
+# Build & frontend outputs
+build/bin/
+frontend/node_modules/
+frontend/dist/
+
+# Runtime portable data
+config.json
+config.json.tmp
+config.json.bak
+logs/
+*.log
+
+# Binaries (distributed via GitHub Releases)
+bin/*.exe
+*.exe
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

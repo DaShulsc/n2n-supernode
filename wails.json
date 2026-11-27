@@ -1,0 +1,20 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "N2N 超级节点",
+  "outputfilename": "N2N超级节点",
+  "frontend:install": "npm install --legacy-peer-deps",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "author": {
+    "name": "M_DaShu",
+    "email": ""
+  },
+  "info": {
+    "companyName": "M_DaShu",
+    "productName": "N2N 超级节点",
+    "productVersion": "2.0.0",
+    "copyright": "Copyright © 2026 M_DaShu",
+    "comments": "N2N 3.x Supernode 桌面管理器"
+  }
+}
