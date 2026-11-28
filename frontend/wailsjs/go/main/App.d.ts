@@ -43,4 +43,6 @@ export function StartService():Promise<void>;
 
 export function StopService():Promise<void>;
 
+export function SwitchCore(arg1:string):Promise<void>;
+
 export function ToggleMaximise():Promise<void>;

@@ -1,24 +1,35 @@
 :root {
-  --win: #12151c;
-  --side: rgba(255, 255, 255, 0.025);
+  --win: #11141b;
+  --side: rgba(255, 255, 255, 0.024);
   --card: rgba(255, 255, 255, 0.04);
   --line: rgba(255, 255, 255, 0.075);
-  --fg: #e8ebf2;
-  --mute: #8b93a7;
-  --acc: #5b8cff;
-  --acc2: #8b5cf6;
+  --fg: #eaedf5;
+  --mute: #8a93a8;
   --ok: #34d399;
   --warn: #fbbf24;
   --err: #f87171;
   --hover: rgba(255, 255, 255, 0.055);
   --modal-bg: #171b24;
+
+  /* Dynamic core accent (default: n2n v3 indigo-violet) */
+  --acc: #5b8cff;
+  --acc2: #8b5cf6;
+  --acc-rgb: 91, 140, 255;
+  --acc2-rgb: 139, 92, 246;
+}
+
+.core-n2n6 {
+  --acc: #10b981;
+  --acc2: #06b6d4;
+  --acc-rgb: 16, 185, 129;
+  --acc2-rgb: 6, 182, 212;
 }
 
 :root.light {
   --win: #f5f7fb;
-  --side: rgba(15, 23, 42, 0.025);
+  --side: rgba(15, 23, 42, 0.022);
   --card: #ffffff;
-  --line: rgba(15, 23, 42, 0.09);
+  --line: rgba(15, 23, 42, 0.088);
   --fg: #141826;
   --mute: #647087;
   --hover: rgba(15, 23, 42, 0.045);
@@ -48,20 +59,78 @@ html, body, #app {
   height: 100%;
   display: flex;
   flex-direction: column;
+  position: relative;
+  background: var(--win);
+  transition: background 0.45s ease;
+}
+
+/* Dual ambient Mica aura layers for silky 60fps crossfade */
+.aura {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  transition: opacity 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.aura-v3 {
   background:
-    radial-gradient(1100px 480px at 10% -10%, rgba(91, 140, 255, 0.11), transparent 60%),
-    radial-gradient(900px 480px at 110% 10%, rgba(139, 92, 246, 0.09), transparent 60%),
-    var(--win);
+    radial-gradient(960px 460px at 14% -12%, rgba(91, 140, 255, 0.14), transparent 62%),
+    radial-gradient(840px 460px at 96% 8%, rgba(139, 92, 246, 0.11), transparent 60%);
+  opacity: 1;
+}
+.aura-n2n6 {
+  background:
+    radial-gradient(960px 460px at 14% -12%, rgba(16, 185, 129, 0.14), transparent 62%),
+    radial-gradient(840px 460px at 96% 8%, rgba(6, 182, 212, 0.12), transparent 60%);
+  opacity: 0;
+}
+.core-n2n6 .aura-v3 {
+  opacity: 0;
+}
+.core-n2n6 .aura-n2n6 {
+  opacity: 1;
+}
+
+/* Radial light wave on core switch */
+.wave-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 30;
+}
+.wave-ring {
+  position: absolute;
+  top: 24px;
+  left: 50%;
+  width: 140px;
+  height: 140px;
+  margin-left: -70px;
+  margin-top: -70px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(var(--acc-rgb), 0.25) 0%, rgba(var(--acc2-rgb), 0.11) 45%, transparent 72%);
+  transform: scale(0);
+  opacity: 0;
+}
+.wave-ring.fire {
+  animation: waveExpand 0.72s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+@keyframes waveExpand {
+  0% { transform: scale(0.25); opacity: 0.95; }
+  65% { opacity: 0.45; }
+  100% { transform: scale(11.5); opacity: 0; }
 }
 
 /* Titlebar */
 .titlebar {
-  height: 40px;
+  height: 48px;
   display: flex;
   align-items: center;
   padding-left: 14px;
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
+  position: relative;
+  z-index: 10;
   --wails-draggable: drag;
 }
 
@@ -69,22 +138,42 @@ html, body, #app {
   --wails-draggable: no-drag;
 }
 
+.tb-side {
+  display: flex;
+  align-items: center;
+  width: 260px;
+  flex-shrink: 0;
+}
+
 .logo-badge {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
   margin-right: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
   background: linear-gradient(135deg, var(--acc), var(--acc2));
+  box-shadow: 0 4px 12px -2px rgba(var(--acc-rgb), 0.45);
+  transition: background 0.45s ease, box-shadow 0.45s ease;
   flex-shrink: 0;
 }
 
 .title-text {
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   letter-spacing: 0.2px;
+}
+
+.pill-badge {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(var(--acc-rgb), 0.14);
+  color: var(--acc);
+  border: 1px solid rgba(var(--acc-rgb), 0.25);
+  transition: all 0.4s ease;
+  white-space: nowrap;
 }
 
 .ver-pill {
@@ -96,8 +185,80 @@ html, body, #app {
   background: var(--hover);
 }
 
+/* Prominent Top Dual-Core Switcher */
+.core-switch-wrap {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+}
+.core-switch {
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(128, 138, 160, 0.12);
+  border: 1px solid var(--line);
+  backdrop-filter: blur(10px);
+  width: 320px;
+  height: 34px;
+  transition: opacity 0.2s ease;
+}
+.core-switch.locked {
+  opacity: 0.7;
+  pointer-events: none;
+}
+.core-thumb {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: calc(50% - 3px);
+  height: calc(100% - 6px);
+  border-radius: 999px;
+  background: linear-gradient(135deg, var(--acc), var(--acc2));
+  box-shadow: 0 4px 16px -2px rgba(var(--acc-rgb), 0.52);
+  transition:
+    transform 0.44s cubic-bezier(0.34, 1.38, 0.64, 1),
+    background 0.45s ease,
+    box-shadow 0.45s ease;
+}
+.core-n2n6 .core-thumb {
+  transform: translateX(100%);
+}
+.core-opt {
+  position: relative;
+  z-index: 2;
+  border: none;
+  background: transparent;
+  color: var(--mute);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: color 0.28s ease;
+  padding: 0 8px;
+}
+.core-opt.active {
+  color: #ffffff;
+  font-weight: 600;
+}
+.core-opt .tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+}
+.core-opt:not(.active) .tag {
+  background: var(--hover);
+  color: var(--mute);
+}
+
 .tb-btn {
-  height: 40px;
+  height: 48px;
   width: 44px;
   border: none;
   background: transparent;
@@ -122,6 +283,8 @@ html, body, #app {
   flex: 1;
   display: flex;
   min-height: 0;
+  position: relative;
+  z-index: 10;
 }
 
 .sidebar {
@@ -147,6 +310,7 @@ html, body, #app {
   background: transparent;
   color: var(--mute);
   font-size: 13px;
+  font-family: inherit;
   cursor: pointer;
   transition: background 0.15s, color 0.15s;
   text-align: left;
@@ -168,7 +332,8 @@ html, body, #app {
   bottom: 9px;
   width: 3px;
   border-radius: 3px;
-  background: var(--acc);
+  background: linear-gradient(180deg, var(--acc), var(--acc2));
+  transition: background 0.45s ease;
 }
 
 .badge {
@@ -186,6 +351,77 @@ html, body, #app {
   overflow-y: auto;
   padding: 22px 24px;
   min-width: 0;
+  position: relative;
+}
+
+/* 3-Phase Core Switch Stage Choreography */
+.stage-wrap {
+  height: 100%;
+  transition: opacity 0.24s cubic-bezier(0.4, 0, 0.2, 1), transform 0.24s cubic-bezier(0.4, 0, 0.2, 1), filter 0.24s ease;
+  will-change: opacity, transform, filter;
+}
+.stage-out {
+  opacity: 0 !important;
+  transform: scale(0.972) translateY(8px) !important;
+  filter: blur(4px) !important;
+  pointer-events: none;
+}
+.stage-in-right {
+  animation: slideR 0.38s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.stage-in-left {
+  animation: slideL 0.38s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+@keyframes slideR {
+  from { opacity: 0; transform: translateX(16px) translateY(6px) scale(0.985); filter: blur(3px); }
+  to { opacity: 1; transform: translateX(0) translateY(0) scale(1); filter: blur(0); }
+}
+@keyframes slideL {
+  from { opacity: 0; transform: translateX(-16px) translateY(6px) scale(0.985); filter: blur(3px); }
+  to { opacity: 1; transform: translateX(0) translateY(0) scale(1); filter: blur(0); }
+}
+
+/* Centered Handoff Overlay */
+.handoff {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.24s ease;
+}
+.handoff.show {
+  opacity: 1;
+  pointer-events: auto;
+}
+.handoff-card {
+  width: 396px;
+  padding: 28px 26px;
+  border-radius: 18px;
+  background: var(--modal-bg);
+  border: 1px solid rgba(var(--acc-rgb), 0.28);
+  box-shadow: 0 24px 64px -18px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(var(--acc-rgb), 0.08);
+  transform: scale(0.95) translateY(8px);
+  transition: transform 0.34s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.45s ease;
+  text-align: center;
+}
+.handoff.show .handoff-card {
+  transform: scale(1) translateY(0);
+}
+.handoff-orb {
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  margin: 0 auto 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, var(--acc), var(--acc2));
+  box-shadow: 0 10px 28px -6px rgba(var(--acc-rgb), 0.65);
+  transition: background 0.45s ease, box-shadow 0.45s ease;
 }
 
 /* Common components */
@@ -193,6 +429,15 @@ html, body, #app {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 14px;
+  transition: border-color 0.35s ease, background 0.35s ease;
+}
+
+.hero-glow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(500px 160px at 0% 0%, rgba(var(--acc-rgb), 0.16), transparent 65%);
+  transition: background 0.5s ease;
 }
 
 .mute {
@@ -215,14 +460,14 @@ html, body, #app {
   cursor: pointer;
   font-size: 13px;
   font-family: inherit;
-  transition: filter 0.15s, transform 0.1s, opacity 0.15s;
+  transition: filter 0.15s, transform 0.1s, opacity 0.15s, background 0.4s ease, box-shadow 0.4s ease;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
 }
 .btn:hover:not(:disabled) {
-  filter: brightness(1.12);
+  filter: brightness(1.1);
 }
 .btn:active:not(:disabled) {
   transform: scale(0.98);
@@ -236,6 +481,7 @@ html, body, #app {
   border: none;
   color: #fff;
   background: linear-gradient(135deg, var(--acc), var(--acc2));
+  box-shadow: 0 6px 18px -6px rgba(var(--acc-rgb), 0.55);
   font-weight: 500;
 }
 
@@ -280,7 +526,7 @@ html, body, #app {
   background: var(--hover);
   border: 1px solid var(--line);
   position: relative;
-  transition: 0.2s;
+  transition: background 0.28s ease, border-color 0.28s ease;
   cursor: pointer;
   flex-shrink: 0;
   padding: 0;
@@ -294,7 +540,7 @@ html, body, #app {
   height: 16px;
   border-radius: 50%;
   background: var(--mute);
-  transition: 0.2s;
+  transition: left 0.24s cubic-bezier(0.34, 1.4, 0.64, 1), background 0.2s;
 }
 .tg.on {
   background: var(--acc);
@@ -359,12 +605,12 @@ html, body, #app {
 }
 
 .pulse {
-  box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55);
+  box-shadow: 0 0 0 0 rgba(var(--acc-rgb), 0.58);
   animation: pulseAnim 2s infinite;
 }
 @keyframes pulseAnim {
-  70% { box-shadow: 0 0 0 10px rgba(52, 211, 153, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+  70% { box-shadow: 0 0 0 10px rgba(var(--acc-rgb), 0); }
+  100% { box-shadow: 0 0 0 0 rgba(var(--acc-rgb), 0); }
 }
 
 .spin {
@@ -386,18 +632,18 @@ html, body, #app {
 .tbl {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 .tbl th {
   text-align: left;
   font-weight: 400;
   font-size: 12px;
   color: var(--mute);
-  padding: 11px 14px;
+  padding: 11px 13px;
   border-bottom: 1px solid var(--line);
 }
 .tbl td {
-  padding: 11px 14px;
+  padding: 11px 13px;
   border-bottom: 1px solid var(--line);
   user-select: text;
 }

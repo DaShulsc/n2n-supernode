@@ -3,6 +3,7 @@ package winutil
 import (
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -10,37 +11,79 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const firewallRuleName = "N2N Supernode UDP"
-
 var (
-	shell32           = windows.NewLazySystemDLL("shell32.dll")
-	procShellExecuteW = shell32.NewProc("ShellExecuteW")
+	shell32             = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW = shell32.NewProc("ShellExecuteExW")
 )
+
+const seeMaskNoCloseProcess = 0x00000040
+
+type shellExecuteInfoW struct {
+	CbSize         uint32
+	FMask          uint32
+	Hwnd           windows.Handle
+	LpVerb         *uint16
+	LpFile         *uint16
+	LpParameters   *uint16
+	LpDirectory    *uint16
+	NShow          int32
+	HInstApp       windows.Handle
+	LpIDList       uintptr
+	LpClass        *uint16
+	HKeyClass      windows.Handle
+	DwHotKey       uint32
+	HIconOrMonitor windows.Handle
+	HProcess       windows.Handle
+}
 
 type FirewallStatus struct {
 	Allowed bool   `json:"allowed"`
 	Detail  string `json:"detail"`
 }
 
-// CheckFirewall checks whether an inbound allow rule exists for the given UDP port and supernode path.
-func CheckFirewall(port int, supernodePath string) FirewallStatus {
-	cmd := exec.Command("netsh", "advfirewall", "firewall", "show", "rule", "name="+firewallRuleName, "verbose")
+func ruleNameForCore(core string) string {
+	if core == "n2n6" {
+		return "N2N6 Supernode UDP"
+	}
+	return "N2N Supernode UDP"
+}
+
+func joinPorts(ports []int) string {
+	parts := make([]string, len(ports))
+	for i, p := range ports {
+		parts[i] = strconv.Itoa(p)
+	}
+	return strings.Join(parts, ",")
+}
+
+// CheckFirewall checks whether an inbound allow rule exists for the given UDP ports and supernode path.
+// Uses chcp 65001 so netsh outputs UTF-8 even when supernodePath contains Chinese characters.
+func CheckFirewall(core string, ports []int, supernodePath string) FirewallStatus {
+	ruleName := ruleNameForCore(core)
+	portLabel := joinPorts(ports)
+	cmdLine := fmt.Sprintf(`chcp 65001>nul & netsh advfirewall firewall show rule name="%s" verbose`, ruleName)
+	cmd := exec.Command("cmd.exe", "/C", cmdLine)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return FirewallStatus{
 			Allowed: false,
-			Detail:  fmt.Sprintf("未检测到放行规则 (UDP %d)", port),
+			Detail:  fmt.Sprintf("未检测到放行规则 (UDP %s)", portLabel),
 		}
 	}
 	text := string(out)
-	portStr := fmt.Sprintf("%d", port)
-	hasPort := strings.Contains(text, portStr)
+	allPorts := true
+	for _, p := range ports {
+		if !strings.Contains(text, strconv.Itoa(p)) {
+			allPorts = false
+			break
+		}
+	}
 	hasProg := supernodePath == "" || strings.Contains(strings.ToLower(text), strings.ToLower(supernodePath))
-	if hasPort && hasProg {
+	if allPorts && hasProg {
 		return FirewallStatus{
 			Allowed: true,
-			Detail:  fmt.Sprintf("已放行 UDP %d", port),
+			Detail:  fmt.Sprintf("已放行 UDP %s", portLabel),
 		}
 	}
 	if !hasProg {
@@ -51,34 +94,41 @@ func CheckFirewall(port int, supernodePath string) FirewallStatus {
 	}
 	return FirewallStatus{
 		Allowed: false,
-		Detail:  fmt.Sprintf("规则端口与当前 %d 不一致，请更新放行", port),
+		Detail:  fmt.Sprintf("规则端口与当前 %s 不一致，请更新放行", portLabel),
 	}
 }
 
-// AllowFirewallElevated triggers a single UAC prompt to add/update the Windows Firewall inbound rule
-// for the specified UDP port and supernode.exe path.
-func AllowFirewallElevated(port int, supernodePath string) error {
-	// Delete old rule (if any) and add fresh inbound allow rule in a single elevated cmd.exe call.
+// AllowFirewallElevated triggers a single UAC prompt and waits until the elevated netsh command exits.
+func AllowFirewallElevated(core string, ports []int, supernodePath string) error {
+	ruleName := ruleNameForCore(core)
+	portList := joinPorts(ports)
 	script := fmt.Sprintf(
-		`/C netsh advfirewall firewall delete rule name="%s" >nul 2>&1 & netsh advfirewall firewall add rule name="%s" dir=in action=allow protocol=UDP localport=%d program="%s" enable=yes profile=any`,
-		firewallRuleName, firewallRuleName, port, supernodePath,
+		`/C chcp 65001>nul & netsh advfirewall firewall delete rule name="%s" >nul 2>&1 & netsh advfirewall firewall add rule name="%s" dir=in action=allow protocol=UDP localport=%s program="%s" enable=yes profile=any`,
+		ruleName, ruleName, portList, supernodePath,
 	)
 	verb, _ := syscall.UTF16PtrFromString("runas")
 	file, _ := syscall.UTF16PtrFromString("cmd.exe")
 	params, _ := syscall.UTF16PtrFromString(script)
-	r, _, err := procShellExecuteW.Call(
-		0,
-		uintptr(unsafe.Pointer(verb)),
-		uintptr(unsafe.Pointer(file)),
-		uintptr(unsafe.Pointer(params)),
-		0,
-		0, // SW_HIDE
-	)
-	if r <= 32 {
-		if r == 5 || err == windows.ERROR_CANCELLED {
+
+	sei := shellExecuteInfoW{
+		CbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		FMask:        seeMaskNoCloseProcess,
+		LpVerb:       verb,
+		LpFile:       file,
+		LpParameters: params,
+		NShow:        0, // SW_HIDE
+	}
+
+	r, _, err := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		if err == windows.ERROR_CANCELLED {
 			return fmt.Errorf("用户取消了管理员授权")
 		}
-		return fmt.Errorf("请求管理员权限失败 (code %d)", r)
+		return fmt.Errorf("请求管理员权限失败: %v", err)
+	}
+	if sei.HProcess != 0 {
+		defer windows.CloseHandle(sei.HProcess)
+		_, _ = windows.WaitForSingleObject(sei.HProcess, 30000)
 	}
 	return nil
 }

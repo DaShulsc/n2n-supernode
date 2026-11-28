@@ -78,6 +78,10 @@ export function StopService() {
   return window['go']['main']['App']['StopService']();
 }
 
+export function SwitchCore(arg1) {
+  return window['go']['main']['App']['SwitchCore'](arg1);
+}
+
 export function ToggleMaximise() {
   return window['go']['main']['App']['ToggleMaximise']();
 }

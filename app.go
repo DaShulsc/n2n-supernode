@@ -22,32 +22,56 @@ import (
 
 const (
 	AppName    = "N2N 超级节点"
-	AppVersion = "2.0.0"
+	AppVersion = "2.1.0"
 	AppAuthor  = "M_DaShu"
 )
 
+// UnifiedNode represents a connected edge for either v3 or n2n6.
+type UnifiedNode struct {
+	Community string  `json:"community"`
+	IP4Addr   string  `json:"ip4addr"`
+	MACAddr   string  `json:"macaddr"`
+	SockAddr  string  `json:"sockaddr"`
+	Proto     string  `json:"proto"`     // v3: UDP/TCP
+	LastAgo   int64   `json:"last_ago"`  // v3: seconds since last heartbeat
+	Version   string  `json:"version"`   // n2n6
+	OS        string  `json:"os"`        // n2n6
+	NATType   string  `json:"nat_type"`  // n2n6
+	IsRelay   bool    `json:"is_relay"`  // n2n6
+	CommKBps  float64 `json:"comm_kbps"` // n2n6
+	Comm24hGB float64 `json:"comm_24h_gb"`
+	Comm30dGB float64 `json:"comm_30d_gb"`
+}
+
 type MetricsSnapshot struct {
-	Nodes        []mgmt.Edge      `json:"nodes"`
-	NodeCount    int              `json:"node_count"`
-	CommCount    int              `json:"comm_count"`
-	FwdRate      float64          `json:"fwd_rate"`   // packets/sec
-	RegRate      float64          `json:"reg_rate"`   // packets/sec
-	TotalFwd     uint64           `json:"total_fwd"`  // forward + broadcast packets
-	TotalReg     uint64           `json:"total_reg"`  // register_super packets
-	Errors       uint64           `json:"errors"`
-	UptimeSec    int64            `json:"uptime_sec"`
-	PID          int              `json:"pid"`
-	State        manager.State    `json:"state"`
-	Stats        mgmt.PacketStats `json:"stats"`
-	LogDropped   uint64           `json:"log_dropped"`
+	Core       string           `json:"core"`
+	Nodes      []UnifiedNode    `json:"nodes"`
+	NodeCount  int              `json:"node_count"`
+	CommCount  int              `json:"comm_count"`
+	IPv6Count  int              `json:"ipv6_count"`
+	FwdRate    float64          `json:"fwd_rate"`   // v3: pkt/s
+	RegRate    float64          `json:"reg_rate"`   // v3: pkt/s
+	TotalFwd   uint64           `json:"total_fwd"`  // v3: forward+broadcast pkts
+	TotalReg   uint64           `json:"total_reg"`  // v3: register_super pkts
+	TotalKBps  float64          `json:"total_kbps"` // n2n6: KB/s
+	Total24hGB float64          `json:"total_24h_gb"`
+	Total30dGB float64          `json:"total_30d_gb"`
+	NATCounts  map[string]int   `json:"nat_counts"`
+	Errors     uint64           `json:"errors"`
+	UptimeSec  int64            `json:"uptime_sec"`
+	PID        int              `json:"pid"`
+	State      manager.State    `json:"state"`
+	Stats      mgmt.PacketStats `json:"stats"`
+	LogDropped uint64           `json:"log_dropped"`
 }
 
 type AppInfo struct {
-	Name             string `json:"name"`
-	Version          string `json:"version"`
-	Author           string `json:"author"`
-	SupernodeVersion string `json:"supernode_version"`
-	BaseDir          string `json:"base_dir"`
+	Name        string `json:"name"`
+	Version     string `json:"version"`
+	Author      string `json:"author"`
+	V3Version   string `json:"v3_version"`
+	N2N6Version string `json:"n2n6_version"`
+	BaseDir     string `json:"base_dir"`
 }
 
 type App struct {
@@ -75,7 +99,6 @@ func resolveBaseDir() string {
 	exe, err := os.Executable()
 	if err == nil {
 		dir := filepath.Dir(exe)
-		// If running via `go run` in temp dir, use cwd instead
 		if !strings.Contains(strings.ToLower(dir), "go-build") {
 			return dir
 		}
@@ -106,8 +129,7 @@ func NewApp() (*App, error) {
 		return nil, fmt.Errorf("初始化日志失败: %w", err)
 	}
 
-	binPath := filepath.Join(baseDir, "bin", "supernode.exe")
-	mgr := manager.New(binPath, store, log)
+	mgr := manager.New(baseDir, store, log)
 
 	return &App{
 		baseDir: baseDir,
@@ -119,17 +141,14 @@ func NewApp() (*App, error) {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-
 	a.log.Infof("%s v%s 启动 (制作人: %s) · 绿色目录: %s", AppName, AppVersion, AppAuthor, a.baseDir)
 
-	// Push batched logs every 200ms to UI
 	a.log.SetBatchHandler(func(batch []logger.Entry) {
 		if a.ctx != nil && !a.exiting.Load() {
 			runtime.EventsEmit(a.ctx, "logs:batch", batch)
 		}
 	})
 
-	// Push state changes to UI and update tray tooltip
 	a.mgr.SetStateHandler(func(st manager.Status) {
 		if a.ctx != nil && !a.exiting.Load() {
 			runtime.EventsEmit(a.ctx, "service:state", st)
@@ -137,13 +156,17 @@ func (a *App) startup(ctx context.Context) {
 		if st.State == manager.StateStopped {
 			a.mu.Lock()
 			a.hasPrevStats = false
-			a.lastMetrics = MetricsSnapshot{State: st.State, LogDropped: a.log.Dropped()}
+			a.lastMetrics = MetricsSnapshot{
+				Core:       st.Core,
+				State:      st.State,
+				LogDropped: a.log.Dropped(),
+				NATCounts:  map[string]int{},
+			}
 			a.mu.Unlock()
 		}
 		a.updateTrayTooltip(st)
 	})
 
-	// Start Windows system tray
 	a.trayIcon = tray.Start(tray.Callbacks{
 		OnOpen: func() {
 			a.ShowWindow()
@@ -168,26 +191,28 @@ func (a *App) startup(ctx context.Context) {
 			a.mu.RLock()
 			cnt := a.lastMetrics.NodeCount
 			a.mu.RUnlock()
+			coreTag := "n2n v3"
+			if st.Core == config.CoreN2N6 {
+				coreTag = "n2n6"
+			}
 			switch st.State {
 			case manager.StateRunning:
-				return fmt.Sprintf("运行中 · UDP %d · %d 个节点", st.UDPPort, cnt), true, false
+				return fmt.Sprintf("[%s] 运行中 · UDP %d · %d 节点", coreTag, st.UDPPort, cnt), true, false
 			case manager.StateStarting:
-				return "正在启动...", false, true
+				return fmt.Sprintf("[%s] 正在启动...", coreTag), false, true
 			case manager.StateStopping:
-				return "正在停止...", true, true
+				return fmt.Sprintf("[%s] 正在停止...", coreTag), true, true
 			default:
-				return "服务已停止", false, false
+				return fmt.Sprintf("[%s] 服务已停止", coreTag), false, false
 			}
 		},
 	})
 
-	// Start background metrics poller
 	bgCtx, cancel := context.WithCancel(context.Background())
 	a.bgCancel = cancel
 	a.bgWG.Add(1)
 	go a.pollLoop(bgCtx)
 
-	// Optional auto-start service on app open
 	if a.store.Get().AutoStartSvc {
 		go func() {
 			time.Sleep(300 * time.Millisecond)
@@ -215,7 +240,6 @@ func (a *App) beforeClose(ctx context.Context) (prevent bool) {
 }
 
 func (a *App) shutdown(ctx context.Context) {
-	// Safety net in case Wails shuts down without ExitAll
 	if !a.exiting.Load() {
 		a.performExit(nil)
 	}
@@ -225,18 +249,22 @@ func (a *App) updateTrayTooltip(st manager.Status) {
 	if a.trayIcon == nil {
 		return
 	}
+	coreTag := "v3"
+	if st.Core == config.CoreN2N6 {
+		coreTag = "n2n6"
+	}
 	switch st.State {
 	case manager.StateRunning:
 		a.mu.RLock()
 		cnt := a.lastMetrics.NodeCount
 		a.mu.RUnlock()
-		a.trayIcon.SetTooltip(fmt.Sprintf("%s - 运行中 (UDP %d · %d 节点)", AppName, st.UDPPort, cnt))
+		a.trayIcon.SetTooltip(fmt.Sprintf("%s [%s] - 运行中 (UDP %d · %d 节点)", AppName, coreTag, st.UDPPort, cnt))
 	case manager.StateStarting:
-		a.trayIcon.SetTooltip(AppName + " - 正在启动...")
+		a.trayIcon.SetTooltip(fmt.Sprintf("%s [%s] - 正在启动...", AppName, coreTag))
 	case manager.StateStopping:
-		a.trayIcon.SetTooltip(AppName + " - 正在停止...")
+		a.trayIcon.SetTooltip(fmt.Sprintf("%s [%s] - 正在停止...", AppName, coreTag))
 	default:
-		a.trayIcon.SetTooltip(AppName + " - 已停止")
+		a.trayIcon.SetTooltip(fmt.Sprintf("%s [%s] - 已停止", AppName, coreTag))
 	}
 }
 
@@ -259,60 +287,102 @@ func (a *App) pollLoop(ctx context.Context) {
 
 func (a *App) collectMetrics(queryEdges bool) {
 	st := a.mgr.Status()
-	cli := a.mgr.MgmtClient()
-
 	snap := MetricsSnapshot{
+		Core:       st.Core,
 		State:      st.State,
 		PID:        st.PID,
 		UptimeSec:  st.UptimeSec,
 		LogDropped: a.log.Dropped(),
+		NATCounts:  map[string]int{},
 	}
 
-	if st.State == manager.StateRunning && cli != nil {
-		if ps, err := cli.QueryPacketStats(); err == nil {
-			now := time.Now()
-			totalFwd := ps.ForwardPkt + ps.BroadcastPkt
-			snap.Stats = ps
-			snap.TotalFwd = totalFwd
-			snap.TotalReg = ps.RegSuperPkt
-			snap.Errors = ps.Errors
-
-			a.mu.Lock()
-			if a.hasPrevStats {
-				dt := now.Sub(a.prevStatsAt).Seconds()
-				if dt > 0.1 {
-					prevFwd := a.prevStats.ForwardPkt + a.prevStats.BroadcastPkt
-					if totalFwd >= prevFwd {
-						snap.FwdRate = float64(totalFwd-prevFwd) / dt
+	if st.State == manager.StateRunning {
+		if st.Core == config.CoreN2N6 {
+			if n6, err := mgmt.QueryN2N6(mgmt.N2N6DefaultMgmtPort); err == nil {
+				nodes := make([]UnifiedNode, 0, len(n6.Nodes))
+				ipv6Cnt := 0
+				for _, e := range n6.Nodes {
+					if strings.Contains(e.SockAddr, "[") {
+						ipv6Cnt++
 					}
-					if ps.RegSuperPkt >= a.prevStats.RegSuperPkt {
-						snap.RegRate = float64(ps.RegSuperPkt-a.prevStats.RegSuperPkt) / dt
+					nodes = append(nodes, UnifiedNode{
+						Community: e.Community,
+						IP4Addr:   e.IP4Addr,
+						MACAddr:   e.MACAddr,
+						SockAddr:  e.SockAddr,
+						Version:   e.Version,
+						OS:        e.OS,
+						NATType:   e.NATType,
+						IsRelay:   e.IsRelay,
+						CommKBps:  e.CommKBps,
+						Comm24hGB: e.Comm24hGB,
+						Comm30dGB: e.Comm30dGB,
+					})
+				}
+				snap.Nodes = nodes
+				snap.NodeCount = len(nodes)
+				snap.CommCount = n6.CommCount
+				snap.IPv6Count = ipv6Cnt
+				snap.TotalKBps = n6.TotalKBps
+				snap.Total24hGB = n6.Total24hGB
+				snap.Total30dGB = n6.Total30dGB
+				snap.NATCounts = n6.NATCounts
+				snap.Errors = n6.Errors
+			}
+		} else if cli := a.mgr.MgmtClient(); cli != nil {
+			if ps, err := cli.QueryPacketStats(); err == nil {
+				now := time.Now()
+				totalFwd := ps.ForwardPkt + ps.BroadcastPkt
+				snap.Stats = ps
+				snap.TotalFwd = totalFwd
+				snap.TotalReg = ps.RegSuperPkt
+				snap.Errors = ps.Errors
+
+				a.mu.Lock()
+				if a.hasPrevStats {
+					dt := now.Sub(a.prevStatsAt).Seconds()
+					if dt > 0.1 {
+						prevFwd := a.prevStats.ForwardPkt + a.prevStats.BroadcastPkt
+						if totalFwd >= prevFwd {
+							snap.FwdRate = float64(totalFwd-prevFwd) / dt
+						}
+						if ps.RegSuperPkt >= a.prevStats.RegSuperPkt {
+							snap.RegRate = float64(ps.RegSuperPkt-a.prevStats.RegSuperPkt) / dt
+						}
 					}
 				}
-			}
-			a.prevStats = ps
-			a.prevStatsAt = now
-			a.hasPrevStats = true
-			// Carry previous nodes if not querying edges this second
-			if !queryEdges {
-				snap.Nodes = a.lastMetrics.Nodes
-				snap.NodeCount = a.lastMetrics.NodeCount
-				snap.CommCount = a.lastMetrics.CommCount
-			}
-			a.mu.Unlock()
-		}
-
-		if queryEdges {
-			if edges, err := cli.QueryEdges(); err == nil {
-				comms := make(map[string]struct{})
-				for _, e := range edges {
-					if e.Community != "" && e.Community != "-/-" {
-						comms[e.Community] = struct{}{}
-					}
+				a.prevStats = ps
+				a.prevStatsAt = now
+				a.hasPrevStats = true
+				if !queryEdges {
+					snap.Nodes = a.lastMetrics.Nodes
+					snap.NodeCount = a.lastMetrics.NodeCount
+					snap.CommCount = a.lastMetrics.CommCount
 				}
-				snap.Nodes = edges
-				snap.NodeCount = len(edges)
-				snap.CommCount = len(comms)
+				a.mu.Unlock()
+			}
+
+			if queryEdges {
+				if edges, err := cli.QueryEdges(); err == nil {
+					comms := make(map[string]struct{})
+					nodes := make([]UnifiedNode, 0, len(edges))
+					for _, e := range edges {
+						if e.Community != "" && e.Community != "-/-" {
+							comms[e.Community] = struct{}{}
+						}
+						nodes = append(nodes, UnifiedNode{
+							Community: e.Community,
+							IP4Addr:   e.IP4Addr,
+							MACAddr:   e.MACAddr,
+							SockAddr:  e.SockAddr,
+							Proto:     e.Proto,
+							LastAgo:   e.LastAgo,
+						})
+					}
+					snap.Nodes = nodes
+					snap.NodeCount = len(nodes)
+					snap.CommCount = len(comms)
+				}
 			}
 		}
 	}
@@ -333,11 +403,12 @@ func (a *App) collectMetrics(queryEdges bool) {
 
 func (a *App) GetAppInfo() AppInfo {
 	return AppInfo{
-		Name:             AppName,
-		Version:          AppVersion,
-		Author:           AppAuthor,
-		SupernodeVersion: a.mgr.Version(),
-		BaseDir:          a.baseDir,
+		Name:        AppName,
+		Version:     AppVersion,
+		Author:      AppAuthor,
+		V3Version:   a.mgr.VersionFor(config.CoreV3),
+		N2N6Version: a.mgr.VersionFor(config.CoreN2N6),
+		BaseDir:     a.baseDir,
 	}
 }
 
@@ -381,22 +452,33 @@ func (a *App) RestartService() error {
 	return a.mgr.Restart()
 }
 
+// SwitchCore stops the old core (if running), verifies complete exit & port release,
+// saves the new core selection, and starts the new core if the old one was running.
+func (a *App) SwitchCore(targetCore string) error {
+	_, err := a.mgr.SwitchCore(targetCore, func(step int) {
+		if a.ctx != nil && !a.exiting.Load() {
+			runtime.EventsEmit(a.ctx, "core:switch-step", step)
+		}
+	})
+	return err
+}
+
 func (a *App) CleanupOrphans() int {
 	return a.mgr.CleanupOrphans()
 }
 
 func (a *App) AllowFirewall() (manager.EnvCheck, error) {
 	cfg := a.store.Get()
-	a.log.Infof("正在请求管理员权限添加防火墙放行规则 (UDP %d)...", cfg.UDPPort)
-	if err := winutil.AllowFirewallElevated(cfg.UDPPort, a.mgr.BinaryPath()); err != nil {
+	ports := cfg.ActivePorts()
+	a.log.Infof("正在请求管理员权限添加 [%s] 防火墙放行规则 (UDP %v)...", cfg.ActiveCore, ports)
+	if err := winutil.AllowFirewallElevated(cfg.ActiveCore, ports, a.mgr.BinaryPath()); err != nil {
 		a.log.Warnf("防火墙放行未完成: %v", err)
 		return a.mgr.CheckEnv(), err
 	}
-	// Give netsh a moment to commit the rule
 	time.Sleep(1200 * time.Millisecond)
 	ec := a.mgr.CheckEnv()
 	if ec.FirewallOK {
-		a.log.Infof("防火墙已成功放行 UDP %d", cfg.UDPPort)
+		a.log.Infof("防火墙已成功放行 [%s] UDP %v", cfg.ActiveCore, ports)
 	}
 	return ec, nil
 }
@@ -457,8 +539,6 @@ func (a *App) RequestClose() {
 	}
 }
 
-// ExitAll terminates supernode, closes Job Object, stops all background goroutines,
-// removes tray icon, flushes logs to disk, and exits the application cleanly.
 func (a *App) ExitAll() {
 	go a.performExit(func(step int) {
 		if a.ctx != nil {
@@ -472,10 +552,8 @@ func (a *App) performExit(emit func(int)) {
 		a.exiting.Store(true)
 		a.log.Info("收到全部退出指令，开始清理所有进程与后台线程...")
 
-		// Steps 0, 1, 2: stop supernode, wait/kill, close Job Object & orphans
 		a.mgr.Shutdown(emit)
 
-		// Step 3: stop polling goroutine
 		if emit != nil {
 			emit(3)
 		}
@@ -484,7 +562,6 @@ func (a *App) performExit(emit func(int)) {
 		}
 		a.bgWG.Wait()
 
-		// Step 4: remove tray icon and flush log buffer
 		if emit != nil {
 			emit(4)
 		}
@@ -494,7 +571,6 @@ func (a *App) performExit(emit func(int)) {
 		a.log.Info("所有线程与子进程已清理完毕，正在退出程序")
 		a.log.Close()
 
-		// Step 5: quit Wails
 		if emit != nil {
 			emit(5)
 			time.Sleep(150 * time.Millisecond)

@@ -32,10 +32,12 @@ const (
 
 type Status struct {
 	State          State  `json:"state"`
+	Core           string `json:"core"` // "v3" | "n2n6"
 	PID            int    `json:"pid"`
 	StartedAt      int64  `json:"started_at"`
 	UptimeSec      int64  `json:"uptime_sec"`
 	UDPPort        int    `json:"udp_port"`
+	Ports          []int  `json:"ports"`
 	ManagementPort int    `json:"management_port"`
 	SpoofEnabled   bool   `json:"spoof_enabled"`
 	JobBound       bool   `json:"job_bound"`
@@ -45,6 +47,7 @@ type Status struct {
 }
 
 type EnvCheck struct {
+	Core         string              `json:"core"`
 	PortOK       bool                `json:"port_ok"`
 	PortDetail   string              `json:"port_detail"`
 	PortOwners   []winutil.PortOwner `json:"port_owners"`
@@ -58,53 +61,70 @@ type EnvCheck struct {
 }
 
 type instance struct {
-	cmd       *exec.Cmd
-	pid       int
-	done      chan struct{}
-	waitErr   error
-	mgmtCli   *mgmt.Client
-	mgmtPass  string
-	startedAt time.Time
-	cfg       config.Config
+	core            string
+	cmd             *exec.Cmd
+	pid             int
+	done            chan struct{}
+	waitErr         error
+	mgmtCli         *mgmt.Client // used by v3
+	mgmtPass        string
+	startedAt       time.Time
+	cfg             config.Config
+	ports           []int
 	intentionalStop bool
 }
 
-// Manager controls the supernode.exe lifecycle with strict serialization,
-// Job Object containment, orphan cleanup, and crash auto-restart.
+// Manager controls both n2n v3 and lucktu/n2n6 supernode lifecycles with strict serialization,
+// Job Object containment, orphan cleanup, port release verification, and safe live core switching.
 type Manager struct {
-	opMu    sync.Mutex // serializes Start / Stop / Restart / Shutdown
+	opMu    sync.Mutex // serializes Start / Stop / Restart / SwitchCore / Shutdown
 	stateMu sync.RWMutex
 
-	binPath string
-	version string
-	store   *config.Store
-	log     *logger.Logger
-	job     *winutil.JobObject
+	baseDir  string
+	binV3    string
+	binN2N6  string
+	verV3    string
+	verN2N6  string
+	store    *config.Store
+	log      *logger.Logger
+	job      *winutil.JobObject
 
-	state     State
-	cur       *instance
-	lastError string
-	spoofHint string
+	state        State
+	cur          *instance
+	lastError    string
+	spoofHint    string
 	shuttingDown bool
 
 	crashTimes []time.Time
-
-	onState func(Status)
+	onState    func(Status)
 }
 
-func New(binPath string, store *config.Store, log *logger.Logger) *Manager {
+func New(baseDir string, store *config.Store, log *logger.Logger) *Manager {
 	job, err := winutil.NewJobObject()
 	if err != nil {
 		log.Warnf("创建 Windows Job Object 失败: %v", err)
 	}
+	binV3 := filepath.Join(baseDir, "bin", "n2n-v3", "supernode.exe")
+	if _, err := os.Stat(binV3); err != nil {
+		// Backward-compatible fallback to bin/supernode.exe
+		legacy := filepath.Join(baseDir, "bin", "supernode.exe")
+		if _, err2 := os.Stat(legacy); err2 == nil {
+			binV3 = legacy
+		}
+	}
+	binN2N6 := filepath.Join(baseDir, "bin", "n2n6", "supernode.exe")
+
 	m := &Manager{
-		binPath: binPath,
+		baseDir: baseDir,
+		binV3:   binV3,
+		binN2N6: binN2N6,
 		store:   store,
 		log:     log,
 		job:     job,
 		state:   StateStopped,
 	}
-	m.version = m.probeVersion()
+	m.verV3 = probeVersion(binV3, "3.1.1")
+	m.verN2N6 = probeVersion(binN2N6, "2.3_7.8")
 	return m
 }
 
@@ -114,57 +134,82 @@ func (m *Manager) SetStateHandler(fn func(Status)) {
 	m.stateMu.Unlock()
 }
 
+func (m *Manager) BinaryPathFor(core string) string {
+	if core == config.CoreN2N6 {
+		return m.binN2N6
+	}
+	return m.binV3
+}
+
 func (m *Manager) BinaryPath() string {
-	return m.binPath
+	return m.BinaryPathFor(m.store.Get().ActiveCore)
 }
 
-func (m *Manager) Version() string {
-	return m.version
+func (m *Manager) VersionFor(core string) string {
+	if core == config.CoreN2N6 {
+		return m.verN2N6
+	}
+	return m.verV3
 }
 
-func (m *Manager) probeVersion() string {
-	if _, err := os.Stat(m.binPath); err != nil {
+func probeVersion(binPath, fallback string) string {
+	if _, err := os.Stat(binPath); err != nil {
 		return "未找到"
 	}
-	cmd := exec.Command(m.binPath, "-h")
+	cmd := exec.Command(binPath, "-h")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, _ := cmd.CombinedOutput()
 	for _, line := range strings.Split(string(out), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.Contains(line, "Welcome to n2n") {
-			// e.g. "Welcome to n2n v.3.1.1 for Windows"
-			parts := strings.Fields(line)
-			for _, p := range parts {
-				if strings.HasPrefix(p, "v.") || strings.HasPrefix(p, "v3") {
-					return strings.TrimPrefix(p, "v.")
+			for _, p := range strings.Fields(line) {
+				if strings.HasPrefix(p, "v.") || strings.HasPrefix(p, "v2") || strings.HasPrefix(p, "v3") {
+					p = strings.TrimPrefix(p, "v.")
+					return strings.TrimPrefix(p, "v")
 				}
 			}
-			return line
 		}
 	}
-	return "3.1.1"
+	return fallback
 }
 
 func (m *Manager) Status() Status {
 	m.stateMu.RLock()
 	defer m.stateMu.RUnlock()
 	cfg := m.store.Get()
+	core := cfg.ActiveCore
+	ports := cfg.ActivePorts()
+	mainPort := ports[0]
+	mgmtPort := cfg.ManagementPort
+	if core == config.CoreN2N6 {
+		mgmtPort = mgmt.N2N6DefaultMgmtPort
+	}
+
 	st := Status{
 		State:          m.state,
-		UDPPort:        cfg.UDPPort,
-		ManagementPort: cfg.ManagementPort,
+		Core:           core,
+		UDPPort:        mainPort,
+		Ports:          ports,
+		ManagementPort: mgmtPort,
 		SpoofEnabled:   cfg.SpoofProtection,
 		JobBound:       m.job != nil && m.state == StateRunning,
-		Version:        m.version,
+		Version:        m.VersionFor(core),
 		LastError:      m.lastError,
 		SpoofHint:      m.spoofHint,
 	}
 	if m.cur != nil {
+		st.Core = m.cur.core
 		st.PID = m.cur.pid
 		st.StartedAt = m.cur.startedAt.Unix()
-		st.UDPPort = m.cur.cfg.UDPPort
-		st.ManagementPort = m.cur.cfg.ManagementPort
+		st.Ports = m.cur.ports
+		st.UDPPort = m.cur.ports[0]
+		if m.cur.core == config.CoreN2N6 {
+			st.ManagementPort = mgmt.N2N6DefaultMgmtPort
+		} else {
+			st.ManagementPort = m.cur.cfg.ManagementPort
+		}
 		st.SpoofEnabled = m.cur.cfg.SpoofProtection
+		st.Version = m.VersionFor(m.cur.core)
 		if m.state == StateRunning {
 			st.UptimeSec = int64(time.Since(m.cur.startedAt).Seconds())
 		}
@@ -175,14 +220,27 @@ func (m *Manager) Status() Status {
 func (m *Manager) MgmtClient() *mgmt.Client {
 	m.stateMu.RLock()
 	defer m.stateMu.RUnlock()
-	if m.state != StateRunning || m.cur == nil {
+	if m.state != StateRunning || m.cur == nil || m.cur.core != config.CoreV3 {
 		return nil
 	}
 	return m.cur.mgmtCli
 }
 
+func (m *Manager) RunningCore() string {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	if m.state != StateRunning || m.cur == nil {
+		return ""
+	}
+	return m.cur.core
+}
+
 func (m *Manager) CheckEnv() EnvCheck {
 	cfg := m.store.Get()
+	core := cfg.ActiveCore
+	ports := cfg.ActivePorts()
+	binPath := m.BinaryPathFor(core)
+
 	m.stateMu.RLock()
 	myPID := uint32(0)
 	if m.cur != nil {
@@ -192,41 +250,48 @@ func (m *Manager) CheckEnv() EnvCheck {
 	m.stateMu.RUnlock()
 
 	ec := EnvCheck{
-		BinaryPath: m.binPath,
+		Core:       core,
+		BinaryPath: binPath,
 		JobBound:   m.job != nil && running,
 	}
-	if _, err := os.Stat(m.binPath); err == nil {
+	if _, err := os.Stat(binPath); err == nil {
 		ec.BinaryOK = true
 	}
 
-	// Check UDP port owners
-	owners, err := winutil.FindUDPPids(cfg.UDPPort)
-	if err != nil {
-		ec.PortOK = true
-		ec.PortDetail = "端口检测暂不可用"
-	} else {
-		var others []winutil.PortOwner
+	// Check all required UDP ports (v3: [port], n2n6: [port, port+1])
+	var conflicts []string
+	var allOthers []winutil.PortOwner
+	for _, p := range ports {
+		owners, err := winutil.FindUDPPids(p)
+		if err != nil {
+			continue
+		}
 		for _, o := range owners {
 			if o.PID != myPID {
-				others = append(others, o)
+				allOthers = append(allOthers, o)
+				conflicts = append(conflicts, fmt.Sprintf("%d:%s(%d)", p, o.Name, o.PID))
 			}
 		}
-		ec.PortOwners = others
-		if len(others) == 0 {
-			ec.PortOK = true
+	}
+	ec.PortOwners = allOthers
+	if len(allOthers) == 0 {
+		ec.PortOK = true
+		if len(ports) == 2 {
 			if running {
-				ec.PortDetail = fmt.Sprintf("UDP %d 正常独占监听", cfg.UDPPort)
+				ec.PortDetail = fmt.Sprintf("UDP %d & %d 正常独占监听", ports[0], ports[1])
 			} else {
-				ec.PortDetail = fmt.Sprintf("UDP %d 空闲可用", cfg.UDPPort)
+				ec.PortDetail = fmt.Sprintf("UDP %d & %d 空闲可用（含 NAT 探测）", ports[0], ports[1])
 			}
 		} else {
-			ec.PortOK = false
-			names := make([]string, 0, len(others))
-			for _, o := range others {
-				names = append(names, fmt.Sprintf("%s(%d)", o.Name, o.PID))
+			if running {
+				ec.PortDetail = fmt.Sprintf("UDP %d 正常独占监听", ports[0])
+			} else {
+				ec.PortDetail = fmt.Sprintf("UDP %d 空闲可用", ports[0])
 			}
-			ec.PortDetail = "被占用: " + strings.Join(names, ", ")
 		}
+	} else {
+		ec.PortOK = false
+		ec.PortDetail = "被占用: " + strings.Join(conflicts, ", ")
 	}
 
 	// Check orphan supernode.exe processes
@@ -245,7 +310,7 @@ func (m *Manager) CheckEnv() EnvCheck {
 		ec.OrphanDetail = fmt.Sprintf("发现 %d 个残留 supernode.exe", len(orphans))
 	}
 
-	fw := winutil.CheckFirewall(cfg.UDPPort, m.binPath)
+	fw := winutil.CheckFirewall(core, ports, binPath)
 	ec.FirewallOK = fw.Allowed
 	ec.FirewallMsg = fw.Detail
 	return ec
@@ -309,7 +374,25 @@ func (m *Manager) CleanupOrphans() int {
 	return killed
 }
 
-// Start launches supernode.exe after cleaning up orphans and checking port conflicts.
+// waitPortsFree polls until all given UDP ports have zero bound processes (up to timeout).
+func (m *Manager) waitPortsFree(ports []int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		busy := false
+		for _, p := range ports {
+			if owners, err := winutil.FindUDPPids(p); err == nil && len(owners) > 0 {
+				busy = true
+				break
+			}
+		}
+		if !busy {
+			return true
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	return false
+}
+
 func (m *Manager) Start() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -328,65 +411,102 @@ func (m *Manager) startLocked() error {
 		return fmt.Errorf("当前状态为 %s，无法启动", curState)
 	}
 
-	if _, err := os.Stat(m.binPath); err != nil {
-		msg := fmt.Sprintf("未找到 supernode.exe (%s)", m.binPath)
+	cfg := m.store.Get()
+	core := cfg.ActiveCore
+	binPath := m.BinaryPathFor(core)
+	ports := cfg.ActivePorts()
+
+	if _, err := os.Stat(binPath); err != nil {
+		msg := fmt.Sprintf("未找到 %s 核心文件 (%s)", core, binPath)
 		m.log.Error(msg)
 		m.setState(StateStopped, msg)
 		return errors.New(msg)
 	}
 
 	m.setState(StateStarting, "")
-	cfg := m.store.Get()
 
-	// 1. Clean up any orphan supernode.exe processes first (prevents SO_REUSEADDR dual-bind bug!)
+	// 1. Clean up any orphan supernode.exe processes first (prevents SO_REUSEADDR dual-bind!)
 	if n := m.CleanupOrphans(); n > 0 {
-		time.Sleep(250 * time.Millisecond)
+		m.waitPortsFree(ports, 1500*time.Millisecond)
 	}
 
-	// 2. Check if UDP port is occupied by any other process
-	if owners, err := winutil.FindUDPPids(cfg.UDPPort); err == nil && len(owners) > 0 {
-		names := make([]string, 0, len(owners))
-		for _, o := range owners {
-			names = append(names, fmt.Sprintf("%s (PID %d)", o.Name, o.PID))
+	// 2. Check all required UDP ports are completely free
+	for _, p := range ports {
+		if owners, err := winutil.FindUDPPids(p); err == nil && len(owners) > 0 {
+			names := make([]string, 0, len(owners))
+			for _, o := range owners {
+				names = append(names, fmt.Sprintf("%s (PID %d)", o.Name, o.PID))
+			}
+			msg := fmt.Sprintf("UDP 端口 %d 已被占用: %s", p, strings.Join(names, ", "))
+			m.log.Error(msg)
+			m.setState(StateStopped, msg)
+			return errors.New(msg)
 		}
-		msg := fmt.Sprintf("UDP 端口 %d 已被占用: %s", cfg.UDPPort, strings.Join(names, ", "))
-		m.log.Error(msg)
-		m.setState(StateStopped, msg)
-		return errors.New(msg)
 	}
 
-	// 3. Build command arguments
-	mgmtPass := randomPassword()
-	args := []string{
-		"-p", fmt.Sprintf("%d", cfg.UDPPort),
-		"-t", fmt.Sprintf("%d", cfg.ManagementPort),
-		"--management-password", mgmtPass,
-	}
-	if strings.TrimSpace(cfg.Federation) != "" {
-		args = append(args, "-F", strings.TrimSpace(cfg.Federation))
-	}
-	if strings.TrimSpace(cfg.AutoIPRange) != "" {
-		args = append(args, "-a", strings.TrimSpace(cfg.AutoIPRange))
-	}
-	if !cfg.SpoofProtection {
-		args = append(args, "-M")
-	}
-	if cfg.Verbose {
-		args = append(args, "-v")
+	// 3. Build core-specific CLI arguments
+	var args []string
+	var mgmtPass string
+	if core == config.CoreN2N6 {
+		args = []string{"-l", fmt.Sprintf("%d", cfg.N2N6.UDPPort)}
+		switch cfg.N2N6.IPMode {
+		case "4":
+			args = append(args, "-4")
+		case "6":
+			args = append(args, "-6")
+		}
+		if tok := strings.TrimSpace(cfg.N2N6.PeerToken); tok != "" {
+			args = append(args, "-E", tok)
+		}
+		if !cfg.N2N6.RelayAdvert {
+			args = append(args, "-Z", "0")
+		}
+		if cfg.N2N6.StatsLimit {
+			statsPath := filepath.Join(m.baseDir, "n2n6_stats.dat")
+			args = append(args, "-c", statsPath)
+		}
+		if bAddr := strings.TrimSpace(cfg.N2N6.BrotherAddr); bAddr != "" {
+			args = append(args, "-b", bAddr)
+		}
+		if bTok := strings.TrimSpace(cfg.N2N6.BrotherToken); bTok != "" {
+			args = append(args, "-B", bTok)
+		}
+		if cfg.Verbose {
+			args = append(args, "-v")
+		}
+	} else {
+		mgmtPass = randomPassword()
+		args = []string{
+			"-p", fmt.Sprintf("%d", cfg.UDPPort),
+			"-t", fmt.Sprintf("%d", cfg.ManagementPort),
+			"--management-password", mgmtPass,
+		}
+		if strings.TrimSpace(cfg.Federation) != "" {
+			args = append(args, "-F", strings.TrimSpace(cfg.Federation))
+		}
+		if strings.TrimSpace(cfg.AutoIPRange) != "" {
+			args = append(args, "-a", strings.TrimSpace(cfg.AutoIPRange))
+		}
+		if !cfg.SpoofProtection {
+			args = append(args, "-M")
+		}
+		if cfg.Verbose {
+			args = append(args, "-v")
+		}
 	}
 
-	// Log sanitized args (mask management password)
+	// Log sanitized args (mask tokens & passwords)
 	safeArgs := make([]string, len(args))
 	copy(safeArgs, args)
 	for i := range safeArgs {
-		if safeArgs[i] == "--management-password" && i+1 < len(safeArgs) {
+		if (safeArgs[i] == "--management-password" || safeArgs[i] == "-E" || safeArgs[i] == "-B") && i+1 < len(safeArgs) {
 			safeArgs[i+1] = "******"
 		}
 	}
-	m.log.Infof("正在启动 supernode.exe，参数: %s", strings.Join(safeArgs, " "))
+	m.log.Infof("正在启动 [%s] supernode.exe，参数: %s", core, strings.Join(safeArgs, " "))
 
-	cmd := exec.Command(m.binPath, args...)
-	cmd.Dir = filepath.Dir(m.binPath)
+	cmd := exec.Command(binPath, args...)
+	cmd.Dir = filepath.Dir(binPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: windowsCreateNoWindow,
@@ -404,7 +524,7 @@ func (m *Manager) startLocked() error {
 	}
 
 	if err := cmd.Start(); err != nil {
-		msg := fmt.Sprintf("启动 supernode.exe 失败: %v", err)
+		msg := fmt.Sprintf("启动 [%s] supernode.exe 失败: %v", core, err)
 		m.log.Error(msg)
 		m.setState(StateStopped, msg)
 		return errors.New(msg)
@@ -418,13 +538,17 @@ func (m *Manager) startLocked() error {
 	}
 
 	inst := &instance{
+		core:      core,
 		cmd:       cmd,
 		pid:       pid,
 		done:      make(chan struct{}),
-		mgmtCli:   mgmt.NewClient(cfg.ManagementPort, mgmtPass),
 		mgmtPass:  mgmtPass,
 		startedAt: time.Now(),
 		cfg:       cfg,
+		ports:     ports,
+	}
+	if core == config.CoreV3 {
+		inst.mgmtCli = mgmt.NewClient(cfg.ManagementPort, mgmtPass)
 	}
 
 	m.stateMu.Lock()
@@ -435,13 +559,13 @@ func (m *Manager) startLocked() error {
 	go m.pipeReader(stderr)
 	go m.waitProcess(inst)
 
-	// Wait briefly to confirm it didn't exit immediately and management port responds
+	// Wait until management port responds (confirms core is alive & ready)
 	deadline := time.Now().Add(2500 * time.Millisecond)
 	ready := false
 	for time.Now().Before(deadline) {
 		select {
 		case <-inst.done:
-			msg := fmt.Sprintf("supernode.exe 启动后立即退出: %v", inst.waitErr)
+			msg := fmt.Sprintf("[%s] supernode.exe 启动后立即退出: %v", core, inst.waitErr)
 			m.log.Error(msg)
 			m.stateMu.Lock()
 			if m.cur == inst {
@@ -452,17 +576,24 @@ func (m *Manager) startLocked() error {
 			return errors.New(msg)
 		default:
 		}
-		if _, err := inst.mgmtCli.QueryTimestamps(); err == nil {
-			ready = true
-			break
+		if core == config.CoreN2N6 {
+			if _, err := mgmt.QueryN2N6(mgmt.N2N6DefaultMgmtPort); err == nil {
+				ready = true
+				break
+			}
+		} else if inst.mgmtCli != nil {
+			if _, err := inst.mgmtCli.QueryTimestamps(); err == nil {
+				ready = true
+				break
+			}
 		}
-		time.Sleep(150 * time.Millisecond)
+		time.Sleep(140 * time.Millisecond)
 	}
 
 	if !ready {
-		m.log.Warnf("supernode.exe (PID %d) 已启动，但管理端口 %d 暂未响应", pid, cfg.ManagementPort)
+		m.log.Warnf("[%s] supernode.exe (PID %d) 已启动，管理端口暂未响应", core, pid)
 	} else {
-		m.log.Infof("supernode.exe 已就绪 (PID %d, UDP %d, 管理端口 127.0.0.1:%d)", pid, cfg.UDPPort, cfg.ManagementPort)
+		m.log.Infof("[%s] supernode.exe 已就绪 (PID %d, UDP %v)", core, pid, ports)
 	}
 	m.setState(StateRunning, "")
 	return nil
@@ -488,7 +619,6 @@ func (m *Manager) pipeReader(r io.Reader) {
 		}
 		m.log.LogRaw(lvl, line)
 
-		// Detect MAC/IP spoofing rejection and surface a friendly hint
 		if strings.Contains(low, "already in use") || strings.Contains(low, "spoofing") {
 			m.stateMu.Lock()
 			m.spoofHint = "检测到客户端 MAC/IP 冲突被拒绝，等待 1~2 分钟自动恢复，或可在设置中关闭“MAC/IP 防冒用保护”以允许立即重连"
@@ -515,8 +645,7 @@ func (m *Manager) waitProcess(inst *instance) {
 		return
 	}
 
-	// Unexpected crash!
-	m.log.Errorf("supernode.exe (PID %d) 意外退出: %v", inst.pid, inst.waitErr)
+	m.log.Errorf("[%s] supernode.exe (PID %d) 意外退出: %v", inst.core, inst.pid, inst.waitErr)
 	m.setState(StateStopped, fmt.Sprintf("进程意外退出: %v", inst.waitErr))
 
 	cfg := m.store.Get()
@@ -524,7 +653,6 @@ func (m *Manager) waitProcess(inst *instance) {
 		return
 	}
 
-	// Rate limit: max 3 restarts in 60 seconds
 	now := time.Now()
 	var recent []time.Time
 	for _, t := range m.crashTimes {
@@ -542,12 +670,11 @@ func (m *Manager) waitProcess(inst *instance) {
 		return
 	}
 
-	m.log.Warnf("2 秒后自动重启 supernode.exe (第 %d/3 次)...", len(recent))
+	m.log.Warnf("2 秒后自动重启 [%s] supernode.exe (第 %d/3 次)...", inst.core, len(recent))
 	time.Sleep(2 * time.Second)
 	_ = m.Start()
 }
 
-// Stop gracefully stops the currently owned supernode.exe and waits until it has completely exited.
 func (m *Manager) Stop() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -566,26 +693,40 @@ func (m *Manager) stopLocked() error {
 
 	inst.intentionalStop = true
 	m.setState(StateStopping, "")
-	m.log.Infof("正在停止 supernode.exe (PID %d)...", inst.pid)
+	m.log.Infof("正在停止 [%s] supernode.exe (PID %d)...", inst.core, inst.pid)
 
-	// 1. Try graceful shutdown via management port (`w <tag>:1:<pw> stop`)
-	if inst.mgmtCli != nil {
+	if inst.core == config.CoreV3 && inst.mgmtCli != nil {
+		// v3 supports graceful UDP stop command
 		if err := inst.mgmtCli.Stop(); err != nil {
-			m.log.Debugf("管理端口优雅停止请求失败，将等待或强制终止: %v", err)
+			m.log.Debugf("管理端口优雅停止请求失败: %v", err)
 		}
-	}
-
-	// 2. Wait up to 5 seconds for exact process exit
-	select {
-	case <-inst.done:
-		m.log.Infof("supernode.exe (PID %d) 已正常退出", inst.pid)
-	case <-time.After(5 * time.Second):
-		m.log.Warnf("supernode.exe (PID %d) 5 秒内未退出，强制终止该 PID", inst.pid)
+		select {
+		case <-inst.done:
+			m.log.Infof("[v3] supernode.exe (PID %d) 已正常退出", inst.pid)
+		case <-time.After(5 * time.Second):
+			m.log.Warnf("[v3] supernode.exe (PID %d) 5 秒内未退出，强制终止该 PID", inst.pid)
+			_ = winutil.KillPID(uint32(inst.pid))
+			select {
+			case <-inst.done:
+			case <-time.After(3 * time.Second):
+			}
+		}
+	} else {
+		// n2n6 does not have a UDP stop command on Windows; terminate exact PID and wait for full exit
 		_ = winutil.KillPID(uint32(inst.pid))
 		select {
 		case <-inst.done:
+			m.log.Infof("[n2n6] supernode.exe (PID %d) 已完全退出", inst.pid)
 		case <-time.After(3 * time.Second):
+			m.log.Warnf("[n2n6] 等待 PID %d 退出超时", inst.pid)
 		}
+	}
+
+	// Verify old UDP ports are completely released by the OS before returning
+	if !m.waitPortsFree(inst.ports, 2500*time.Millisecond) {
+		m.log.Warnf("端口 %v 释放较慢，再次检查残留进程", inst.ports)
+		m.CleanupOrphans()
+		m.waitPortsFree(inst.ports, 1500*time.Millisecond)
 	}
 
 	m.stateMu.Lock()
@@ -597,19 +738,77 @@ func (m *Manager) stopLocked() error {
 	return nil
 }
 
-// Restart synchronously stops and then starts supernode.exe.
 func (m *Manager) Restart() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	if err := m.stopLocked(); err != nil {
 		return err
 	}
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(120 * time.Millisecond)
 	return m.startLocked()
 }
 
-// Shutdown stops any running supernode, closes the Job Object, and cleans up orphans.
-// Safe to call in ANY state (stopped / starting / running / stopping).
+// SwitchCore strictly serializes switching between v3 and n2n6.
+// If the current core is running, it guarantees the old process has completely exited
+// and all UDP ports are released before starting the new core.
+func (m *Manager) SwitchCore(targetCore string, onStep func(step int)) (wasRunning bool, err error) {
+	if targetCore != config.CoreV3 && targetCore != config.CoreN2N6 {
+		return false, fmt.Errorf("不支持的内核: %s", targetCore)
+	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.stateMu.RLock()
+	wasRunning = m.state == StateRunning || m.state == StateStarting
+	oldInst := m.cur
+	m.stateMu.RUnlock()
+
+	curCore := m.store.Get().ActiveCore
+	if curCore == targetCore && !wasRunning {
+		return false, nil
+	}
+
+	m.log.Infof("开始切换内核: %s → %s (当前运行中: %v)", curCore, targetCore, wasRunning)
+
+	if wasRunning {
+		if onStep != nil {
+			onStep(0) // Step 0: stopping old core
+		}
+		if err := m.stopLocked(); err != nil {
+			return true, err
+		}
+		if onStep != nil {
+			onStep(1) // Step 1: verifying exit & port release
+		}
+		m.CleanupOrphans()
+		if oldInst != nil {
+			m.waitPortsFree(oldInst.ports, 2000*time.Millisecond)
+		}
+	}
+
+	// Persist active core selection
+	if _, err := m.store.SetActiveCore(targetCore); err != nil {
+		return wasRunning, err
+	}
+	m.emitState()
+
+	if wasRunning {
+		if onStep != nil {
+			onStep(2) // Step 2: starting new core
+		}
+		if err := m.startLocked(); err != nil {
+			return true, err
+		}
+		if onStep != nil {
+			onStep(3) // Step 3: done
+		}
+	}
+
+	m.log.Infof("内核切换完成: 当前激活 [%s]", targetCore)
+	return wasRunning, nil
+}
+
 func (m *Manager) Shutdown(onStep func(step int)) {
 	m.stateMu.Lock()
 	m.shuttingDown = true
