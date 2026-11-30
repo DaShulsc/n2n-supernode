@@ -97,6 +97,16 @@ func (c *Config) Sanitize() {
 	if c.N2N6.UDPPort < 1 || c.N2N6.UDPPort > 65534 {
 		c.N2N6.UDPPort = def.N2N6.UDPPort
 	}
+	// Keep main UDP port synchronized across both cores so switching modes uses the same port seamlessly
+	if c.ActiveCore == CoreN2N6 {
+		if c.N2N6.UDPPort >= 1 && c.N2N6.UDPPort <= 65534 && c.N2N6.UDPPort != c.ManagementPort {
+			c.UDPPort = c.N2N6.UDPPort
+		}
+	} else {
+		if c.UDPPort >= 1 && c.UDPPort <= 65534 && c.UDPPort != 5646 && c.UDPPort+1 != 5646 {
+			c.N2N6.UDPPort = c.UDPPort
+		}
+	}
 	switch c.N2N6.IPMode {
 	case "dual", "4", "6":
 	default:

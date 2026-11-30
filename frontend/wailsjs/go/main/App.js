@@ -18,6 +18,10 @@ export function ClearLogs() {
   return window['go']['main']['App']['ClearLogs']();
 }
 
+export function ClearPortOccupation() {
+  return window['go']['main']['App']['ClearPortOccupation']();
+}
+
 export function ExitAll() {
   return window['go']['main']['App']['ExitAll']();
 }
@@ -48,6 +52,10 @@ export function HideToTray() {
 
 export function MinimizeWindow() {
   return window['go']['main']['App']['MinimizeWindow']();
+}
+
+export function OpenAuthorGitHub() {
+  return window['go']['main']['App']['OpenAuthorGitHub']();
 }
 
 export function OpenLogDir() {

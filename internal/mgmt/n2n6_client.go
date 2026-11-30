@@ -140,11 +140,17 @@ func parseN2N6Output(text string) N2N6Snapshot {
 			if len(fields) >= 7 {
 				isRelay := fields[0] == "*"
 				nat := strings.Join(fields[6:], " ")
+				wan := strings.TrimSpace(fields[3])
+				if wan == "0.0.0.0:0" || wan == "0.0.0.0" {
+					wan = "-"
+				} else if strings.HasPrefix(wan, "0.0.0.0:0/") {
+					wan = strings.TrimPrefix(wan, "0.0.0.0:0/")
+				}
 				e := N2N6Edge{
 					Community: curComm,
 					MACAddr:   fields[1],
 					IP4Addr:   fields[2],
-					SockAddr:  fields[3],
+					SockAddr:  wan,
 					Version:   fields[4],
 					OS:        fields[5],
 					NATType:   nat,

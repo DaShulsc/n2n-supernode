@@ -120,6 +120,7 @@ export namespace main {
 	    name: string;
 	    version: string;
 	    author: string;
+	    github_url: string;
 	    v3_version: string;
 	    n2n6_version: string;
 	    base_dir: string;
@@ -133,6 +134,7 @@ export namespace main {
 	        this.name = source["name"];
 	        this.version = source["version"];
 	        this.author = source["author"];
+	        this.github_url = source["github_url"];
 	        this.v3_version = source["v3_version"];
 	        this.n2n6_version = source["n2n6_version"];
 	        this.base_dir = source["base_dir"];

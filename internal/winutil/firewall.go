@@ -48,6 +48,13 @@ func ruleNameForCore(core string) string {
 	return "N2N Supernode UDP"
 }
 
+func tcpRuleNameForCore(core string) string {
+	if core == "n2n6" {
+		return "N2N6 Supernode TCP"
+	}
+	return "N2N Supernode TCP"
+}
+
 func joinPorts(ports []int) string {
 	parts := make([]string, len(ports))
 	for i, p := range ports {
@@ -99,12 +106,14 @@ func CheckFirewall(core string, ports []int, supernodePath string) FirewallStatu
 }
 
 // AllowFirewallElevated triggers a single UAC prompt and waits until the elevated netsh command exits.
+// It allows both UDP and TCP on the configured ports so n2n6 WebSocket relay (-w) and v3 TCP mode also pass through.
 func AllowFirewallElevated(core string, ports []int, supernodePath string) error {
 	ruleName := ruleNameForCore(core)
+	tcpRuleName := tcpRuleNameForCore(core)
 	portList := joinPorts(ports)
 	script := fmt.Sprintf(
-		`/C chcp 65001>nul & netsh advfirewall firewall delete rule name="%s" >nul 2>&1 & netsh advfirewall firewall add rule name="%s" dir=in action=allow protocol=UDP localport=%s program="%s" enable=yes profile=any`,
-		ruleName, ruleName, portList, supernodePath,
+		`/C chcp 65001>nul & netsh advfirewall firewall delete rule name="%s" >nul 2>&1 & netsh advfirewall firewall delete rule name="%s" >nul 2>&1 & netsh advfirewall firewall add rule name="%s" dir=in action=allow protocol=UDP localport=%s program="%s" enable=yes profile=any & netsh advfirewall firewall add rule name="%s" dir=in action=allow protocol=TCP localport=%s program="%s" enable=yes profile=any >nul 2>&1`,
+		ruleName, tcpRuleName, ruleName, portList, supernodePath, tcpRuleName, portList, supernodePath,
 	)
 	verb, _ := syscall.UTF16PtrFromString("runas")
 	file, _ := syscall.UTF16PtrFromString("cmd.exe")
@@ -129,6 +138,31 @@ func AllowFirewallElevated(core string, ports []int, supernodePath string) error
 	if sei.HProcess != 0 {
 		defer windows.CloseHandle(sei.HProcess)
 		_, _ = windows.WaitForSingleObject(sei.HProcess, 30000)
+	}
+	return nil
+}
+
+// RunElevatedCmd executes a cmd.exe script with UAC elevation if needed and waits for completion.
+func RunElevatedCmd(script string) error {
+	verb, _ := syscall.UTF16PtrFromString("runas")
+	file, _ := syscall.UTF16PtrFromString("cmd.exe")
+	params, _ := syscall.UTF16PtrFromString(script)
+
+	sei := shellExecuteInfoW{
+		CbSize:       uint32(unsafe.Sizeof(shellExecuteInfoW{})),
+		FMask:        seeMaskNoCloseProcess,
+		LpVerb:       verb,
+		LpFile:       file,
+		LpParameters: params,
+		NShow:        0,
+	}
+	r, _, err := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
+	if r == 0 {
+		return err
+	}
+	if sei.HProcess != 0 {
+		defer windows.CloseHandle(sei.HProcess)
+		_, _ = windows.WaitForSingleObject(sei.HProcess, 15000)
 	}
 	return nil
 }

@@ -258,10 +258,17 @@ func (m *Manager) CheckEnv() EnvCheck {
 		ec.BinaryOK = true
 	}
 
-	// Check all required UDP ports (v3: [port], n2n6: [port, port+1])
+	// Check all required UDP ports (v3: [port, mgmtPort], n2n6: [port, port+1, 5646])
+	mgmtPort := cfg.ManagementPort
+	if core == config.CoreN2N6 {
+		mgmtPort = mgmt.N2N6DefaultMgmtPort
+	}
+	checkPorts := append([]int{}, ports...)
+	checkPorts = append(checkPorts, mgmtPort)
+
 	var conflicts []string
 	var allOthers []winutil.PortOwner
-	for _, p := range ports {
+	for _, p := range checkPorts {
 		owners, err := winutil.FindUDPPids(p)
 		if err != nil {
 			continue
@@ -345,7 +352,7 @@ func randomPassword() string {
 	return hex.EncodeToString(b)
 }
 
-// CleanupOrphans terminates any supernode.exe processes not owned by this Manager.
+// CleanupOrphans terminates any legacy supernode-web.exe watchdog and stray supernode.exe processes not owned by this Manager.
 func (m *Manager) CleanupOrphans() int {
 	m.stateMu.RLock()
 	myPID := uint32(0)
@@ -354,11 +361,20 @@ func (m *Manager) CleanupOrphans() int {
 	}
 	m.stateMu.RUnlock()
 
+	killed := 0
+	if legacyWatchdogs, err := winutil.FindProcessesByName("supernode-web.exe"); err == nil {
+		for _, w := range legacyWatchdogs {
+			m.log.Warnf("检测到旧版 supernode-web.exe 守护进程 (PID %d)，正在停止以防端口被抢占...", w.PID)
+			if err := winutil.KillPID(w.PID); err == nil {
+				killed++
+			}
+		}
+	}
+
 	procs, err := winutil.FindProcessesByName("supernode.exe")
 	if err != nil {
-		return 0
+		return killed
 	}
-	killed := 0
 	for _, p := range procs {
 		if p.PID == myPID {
 			continue
@@ -372,6 +388,69 @@ func (m *Manager) CleanupOrphans() int {
 		}
 	}
 	return killed
+}
+
+// ClearPortOccupiers forcefully terminates any external processes occupying the required UDP ports
+// (both the main service UDP port(s) and the management UDP port), plus any legacy watchdogs or orphans,
+// and waits until all required UDP ports are completely free.
+func (m *Manager) ClearPortOccupiers() (int, error) {
+	m.stateMu.RLock()
+	myPID := uint32(0)
+	if m.cur != nil {
+		myPID = uint32(m.cur.pid)
+	}
+	m.stateMu.RUnlock()
+
+	selfPID := uint32(os.Getpid())
+	cfg := m.store.Get()
+	ports := append([]int{}, cfg.ActivePorts()...)
+	if cfg.ActiveCore == config.CoreN2N6 {
+		ports = append(ports, mgmt.N2N6DefaultMgmtPort)
+	} else {
+		ports = append(ports, cfg.ManagementPort)
+	}
+
+	killed := m.CleanupOrphans()
+	seenPID := make(map[uint32]bool)
+
+	for _, p := range ports {
+		owners, err := winutil.FindUDPPids(p)
+		if err != nil {
+			continue
+		}
+		for _, o := range owners {
+			if o.PID == 0 || o.PID == myPID || o.PID == selfPID || seenPID[o.PID] {
+				continue
+			}
+			// Protect companion N2N Edge Pro GUI if running on the same machine
+			if strings.EqualFold(o.Name, "N2N边缘节点.exe") {
+				continue
+			}
+			seenPID[o.PID] = true
+			m.log.Warnf("正在强制清除占用 UDP 端口 %d 的进程: %s (PID %d)...", p, o.Name, o.PID)
+			if err := winutil.KillPID(o.PID); err == nil {
+				killed++
+				m.log.Infof("已终止占用端口 %d 的进程 %s (PID %d)", p, o.Name, o.PID)
+			} else {
+				// Fallback to elevated taskkill if standard OpenProcess termination failed
+				_ = winutil.RunElevatedCmd(fmt.Sprintf("/C taskkill /F /PID %d /T >nul 2>&1", o.PID))
+				killed++
+			}
+		}
+	}
+
+	if !m.waitPortsFree(ports, 2000*time.Millisecond) {
+		return killed, errors.New("部分端口仍被系统进程占用，请尝试在设置中更换其他 UDP 端口")
+	}
+
+	m.stateMu.Lock()
+	if strings.Contains(m.lastError, "占用") || strings.Contains(strings.ToLower(m.lastError), "bind") {
+		m.lastError = ""
+	}
+	m.stateMu.Unlock()
+	m.emitState()
+
+	return killed, nil
 }
 
 // waitPortsFree polls until all given UDP ports have zero bound processes (up to timeout).
@@ -426,12 +505,19 @@ func (m *Manager) startLocked() error {
 	m.setState(StateStarting, "")
 
 	// 1. Clean up any orphan supernode.exe processes first (prevents SO_REUSEADDR dual-bind!)
+	mgmtPort := cfg.ManagementPort
+	if core == config.CoreN2N6 {
+		mgmtPort = mgmt.N2N6DefaultMgmtPort
+	}
+	allRequiredPorts := append([]int{}, ports...)
+	allRequiredPorts = append(allRequiredPorts, mgmtPort)
+
 	if n := m.CleanupOrphans(); n > 0 {
-		m.waitPortsFree(ports, 1500*time.Millisecond)
+		m.waitPortsFree(allRequiredPorts, 1500*time.Millisecond)
 	}
 
-	// 2. Check all required UDP ports are completely free
-	for _, p := range ports {
+	// 2. Check all required UDP ports (including management port) are completely free
+	for _, p := range allRequiredPorts {
 		if owners, err := winutil.FindUDPPids(p); err == nil && len(owners) > 0 {
 			names := make([]string, 0, len(owners))
 			for _, o := range owners {

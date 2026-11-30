@@ -22,8 +22,9 @@ import (
 
 const (
 	AppName    = "N2N 超级节点"
-	AppVersion = "2.1.0"
+	AppVersion = "2.2.0"
 	AppAuthor  = "M_DaShu"
+	GitHubURL  = "https://github.com/DaShulsc/n2n-supernode"
 )
 
 // UnifiedNode represents a connected edge for either v3 or n2n6.
@@ -69,6 +70,7 @@ type AppInfo struct {
 	Name        string `json:"name"`
 	Version     string `json:"version"`
 	Author      string `json:"author"`
+	GitHubURL   string `json:"github_url"`
 	V3Version   string `json:"v3_version"`
 	N2N6Version string `json:"n2n6_version"`
 	BaseDir     string `json:"base_dir"`
@@ -328,6 +330,18 @@ func (a *App) collectMetrics(queryEdges bool) {
 				snap.Total30dGB = n6.Total30dGB
 				snap.NATCounts = n6.NATCounts
 				snap.Errors = n6.Errors
+			} else {
+				a.mu.RLock()
+				snap.Nodes = a.lastMetrics.Nodes
+				snap.NodeCount = a.lastMetrics.NodeCount
+				snap.CommCount = a.lastMetrics.CommCount
+				snap.IPv6Count = a.lastMetrics.IPv6Count
+				snap.TotalKBps = a.lastMetrics.TotalKBps
+				snap.Total24hGB = a.lastMetrics.Total24hGB
+				snap.Total30dGB = a.lastMetrics.Total30dGB
+				snap.NATCounts = a.lastMetrics.NATCounts
+				snap.Errors = a.lastMetrics.Errors
+				a.mu.Unlock()
 			}
 		} else if cli := a.mgr.MgmtClient(); cli != nil {
 			if ps, err := cli.QueryPacketStats(); err == nil {
@@ -406,9 +420,16 @@ func (a *App) GetAppInfo() AppInfo {
 		Name:        AppName,
 		Version:     AppVersion,
 		Author:      AppAuthor,
+		GitHubURL:   GitHubURL,
 		V3Version:   a.mgr.VersionFor(config.CoreV3),
 		N2N6Version: a.mgr.VersionFor(config.CoreN2N6),
 		BaseDir:     a.baseDir,
+	}
+}
+
+func (a *App) OpenAuthorGitHub() {
+	if a.ctx != nil {
+		runtime.BrowserOpenURL(a.ctx, GitHubURL)
 	}
 }
 
@@ -465,6 +486,12 @@ func (a *App) SwitchCore(targetCore string) error {
 
 func (a *App) CleanupOrphans() int {
 	return a.mgr.CleanupOrphans()
+}
+
+// ClearPortOccupation forcefully kills processes occupying the configured UDP ports and returns updated EnvCheck.
+func (a *App) ClearPortOccupation() (manager.EnvCheck, error) {
+	_, err := a.mgr.ClearPortOccupiers()
+	return a.mgr.CheckEnv(), err
 }
 
 func (a *App) AllowFirewall() (manager.EnvCheck, error) {

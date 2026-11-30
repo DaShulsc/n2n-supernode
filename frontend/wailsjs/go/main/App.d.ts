@@ -13,6 +13,8 @@ export function CleanupOrphans():Promise<number>;
 
 export function ClearLogs():Promise<void>;
 
+export function ClearPortOccupation():Promise<manager.EnvCheck>;
+
 export function ExitAll():Promise<void>;
 
 export function GetAppInfo():Promise<main.AppInfo>;
@@ -28,6 +30,8 @@ export function GetStatus():Promise<manager.Status>;
 export function HideToTray():Promise<void>;
 
 export function MinimizeWindow():Promise<void>;
+
+export function OpenAuthorGitHub():Promise<void>;
 
 export function OpenLogDir():Promise<void>;
 

@@ -12,10 +12,12 @@
     RestartService,
     SwitchCore,
     CleanupOrphans,
+    ClearPortOccupation,
     AllowFirewall,
     GetRecentLogs,
     ClearLogs,
     OpenLogDir,
+    OpenAuthorGitHub,
     MinimizeWindow,
     ToggleMaximise,
     RequestClose,
@@ -25,12 +27,14 @@
   import { EventsOn } from '../wailsjs/runtime/runtime.js'
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
 
   let page = $state('dash')
   let appInfo = $state({
     name: 'N2N 超级节点',
-    version: '2.1.0',
+    version: '2.2.0',
     author: 'M_DaShu',
+    github_url: 'https://github.com/DaShulsc/n2n-supernode',
     v3_version: '3.1.1',
     n2n6_version: '2.3_7.8',
     base_dir: '',
@@ -108,7 +112,8 @@
     binary_path: '',
   })
 
-  // Visual core state (tracks color theme & animation smoothly)
+  // Visual core state (themeCore drives top pill & pre-composited aura; visualCore drives page DOM)
+  let themeCore = $state('v3')
   let visualCore = $state('v3')
   let switching = $state(false)
   let stageOut = $state(false)
@@ -141,6 +146,7 @@
   let needRestart = $state(false)
   let saveErr = $state('')
   let fwBusy = $state(false)
+  let portClearBusy = $state(false)
 
   // Modals
   let showCloseModal = $state(false)
@@ -180,6 +186,7 @@
       ])
       appInfo = info
       cfg = c
+      themeCore = c.active_core || 'v3'
       visualCore = c.active_core || 'v3'
       applyTheme(c.theme)
       status = st
@@ -194,6 +201,7 @@
       EventsOn('service:state', (st) => {
         status = st
         if (!switching && st.core) {
+          themeCore = st.core
           visualCore = st.core
         }
         if (st.state === 'running' || st.state === 'stopped') {
@@ -241,70 +249,91 @@
     unsubs.forEach((fn) => fn && fn())
   })
 
-  // 3-Phase Choreographed Dual-Core Switch
+  // 60FPS Pure-GPU Choreographed Dual-Core Switch
   async function handleSwitchCore(targetCore) {
-    if (switching || targetCore === cfg.active_core) return
+    if (switching || targetCore === themeCore) return
     switching = true
     needRestart = false
     const wasRunning = status.state === 'running' || status.state === 'starting'
     const dir = targetCore === 'n2n6' ? 'right' : 'left'
-    handoffFrom = cfg.active_core === 'n2n6' ? 'n2n6 双栈增强' : 'n2n v3.1.1'
-    handoffTo = targetCore === 'n2n6' ? 'n2n6 双栈增强' : 'n2n v3.1.1 标准'
-    handoffStep = 0
 
-    // Phase 1: Dissolve center stage out + slide capsule + fire radial light wave + morph theme color
+    // Phase 1: Slide top pill & crossfade pre-composited aura immediately while fading out current stage
+    themeCore = targetCore
     stageAnim = ''
     stageOut = true
-    visualCore = targetCore
     waveActive = false
     waveKey += 1
     await tick()
     waveActive = true
-    await sleep(220)
 
-    // Phase 2: If running, show frosted-glass live handoff card while backend stops old & starts new
-    if (wasRunning) {
-      showHandoff = true
+    if (!wasRunning) {
+      // Fast path when stopped: persist asynchronously and swap DOM at trough of fade-out
+      const bgSwitch = SwitchCore(targetCore).catch(() => {})
+      await sleep(130)
+
+      cfg.active_core = targetCore
+      visualCore = targetCore
+      status.core = targetCore
+      await nextFrame()
+
+      stageOut = false
+      stageAnim = dir === 'right' ? 'stage-in-right' : 'stage-in-left'
+      switching = false
+      setTimeout(async () => {
+        stageAnim = ''
+        await bgSwitch
+        refreshEnv()
+      }, 240)
+      return
     }
 
+    // Running path: show 3-step live handoff card while backend stops old & starts new
+    handoffFrom = visualCore === 'n2n6' ? 'n2n6 双栈增强' : 'n2n v3.1.1'
+    handoffTo = targetCore === 'n2n6' ? 'n2n6 双栈增强' : 'n2n v3.1.1 标准'
+    handoffStep = 0
+    await sleep(140)
+    showHandoff = true
+
     const tStart = Date.now()
+    let switchErr = ''
     try {
       await SwitchCore(targetCore)
     } catch (e) {
+      switchErr = typeof e === 'string' ? e : (e && e.message) ? e.message : ''
       console.error('SwitchCore error:', e)
     }
 
-    // Ensure handoff animation feels unhurried & legible when running
-    if (wasRunning) {
-      const elapsed = Date.now() - tStart
-      if (elapsed < 650) {
-        await sleep(650 - elapsed)
-      }
-      handoffStep = 3
-      await sleep(180)
-      showHandoff = false
-      await sleep(200)
-    } else {
-      await sleep(60)
+    const elapsed = Date.now() - tStart
+    if (elapsed < 600) {
+      await sleep(600 - elapsed)
     }
+    handoffStep = 3
+    await sleep(150)
+    showHandoff = false
+    await sleep(150)
 
     // Refresh authoritative state from Go backend
     try {
       const [c, st, m, ec] = await Promise.all([GetConfig(), GetStatus(), GetMetrics(), CheckEnv()])
       cfg = c
+      themeCore = c.active_core
       visualCore = c.active_core
+      if (switchErr && !st.last_error) {
+        st.last_error = switchErr
+      }
       status = st
       if (m) metrics = m
       env = ec
     } catch {}
 
     // Phase 3: Reveal new core interface with directional glide
+    await nextFrame()
     stageOut = false
     stageAnim = dir === 'right' ? 'stage-in-right' : 'stage-in-left'
     switching = false
     setTimeout(() => {
       stageAnim = ''
-    }, 420)
+    }, 240)
   }
 
   async function toggleService() {
@@ -378,6 +407,25 @@
     await refreshEnv()
   }
 
+  async function handleClearPortAndStart(autoStart = true) {
+    if (portClearBusy) return
+    portClearBusy = true
+    try {
+      env = await ClearPortOccupation()
+      status = await GetStatus()
+      if (autoStart && status.state === 'stopped') {
+        await StartService()
+        status = await GetStatus()
+        await refreshEnv()
+      }
+    } catch {
+      status = await GetStatus()
+      await refreshEnv()
+    } finally {
+      portClearBusy = false
+    }
+  }
+
   async function handleClearLogs() {
     await ClearLogs()
     logs = []
@@ -419,6 +467,7 @@
   }
 
   let isN6 = $derived(visualCore === 'n2n6')
+  let isThemeN6 = $derived(themeCore === 'n2n6')
   let v3ChartMax = $derived(Math.max(20, ...v3FwdHist, ...v3RegHist))
   let v3FwdLine = $derived(buildLine(v3FwdHist, v3ChartMax))
   let v3RegLine = $derived(buildLine(v3RegHist, v3ChartMax))
@@ -466,7 +515,7 @@
   let activePortLabel = $derived(isN6 ? `UDP ${cfg.n2n6.udp_port} & ${cfg.n2n6.udp_port + 1}` : `UDP ${cfg.udp_port}`)
 </script>
 
-<div class="app-shell {isN6 ? 'core-n2n6' : ''}">
+<div class="app-shell {isThemeN6 ? 'core-n2n6' : ''}">
   <!-- Dual ambient Mica layers -->
   <div class="aura aura-v3"></div>
   <div class="aura aura-n2n6"></div>
@@ -490,21 +539,21 @@
         </svg>
       </div>
       <span class="title-text">{appInfo.name}</span>
-      <span class="pill-badge" style="margin-left:8px;">{isN6 ? `n2n6 v${appInfo.n2n6_version}` : `v${appInfo.v3_version}`}</span>
+      <span class="pill-badge" style="margin-left:8px;">{isThemeN6 ? `n2n6 v${appInfo.n2n6_version}` : `v${appInfo.v3_version}`}</span>
     </div>
 
     <!-- 居中醒目双核切换胶囊 -->
     <div class="core-switch-wrap">
       <div class="core-switch no-drag {switching ? 'locked' : ''}" role="tablist" aria-label="切换超级节点内核">
         <div class="core-thumb"></div>
-        <button class="core-opt {!isN6 ? 'active' : ''}" onclick={() => handleSwitchCore('v3')}>
+        <button class="core-opt {!isThemeN6 ? 'active' : ''}" onclick={() => handleSwitchCore('v3')}>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 3" />
           </svg>
           <span>n2n v3</span>
           <span class="tag">标准</span>
         </button>
-        <button class="core-opt {isN6 ? 'active' : ''}" onclick={() => handleSwitchCore('n2n6')}>
+        <button class="core-opt {isThemeN6 ? 'active' : ''}" onclick={() => handleSwitchCore('n2n6')}>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
             <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
           </svg>
@@ -581,9 +630,15 @@
           全部退出
         </button>
       </div>
-      <div class="mute" style="font-size:11px;text-align:center;margin-top:4px;">
-        {appInfo.author} 制作 · v{appInfo.version}
-      </div>
+      <button
+        style="border:none;background:none;padding:6px 4px 2px;color:var(--mute);font-size:11px;cursor:pointer;font-family:inherit;display:flex;align-items:center;justify-content:center;gap:5px;width:100%;"
+        onclick={() => OpenAuthorGitHub()}
+        title="访问 GitHub: DaShulsc/n2n-supernode"
+      >
+        <span>Crafted by</span>
+        <span style="font-weight:600;color:var(--fg);">{appInfo.author}</span>
+        <span style="opacity:0.65;">· v{appInfo.version}</span>
+      </button>
     </aside>
 
     <!-- 主内容区 -->
@@ -692,6 +747,15 @@
               <div class="banner banner-err">
                 <span style="color:var(--err);font-weight:700;">!</span>
                 <span style="flex:1">{status.last_error}</span>
+                {#if status.last_error.includes('占用') || status.last_error.toLowerCase().includes('bind') || !env.port_ok}
+                  <button
+                    class="btn btn-sm btn-primary"
+                    disabled={portClearBusy || isBusy}
+                    onclick={() => handleClearPortAndStart(true)}
+                  >
+                    {portClearBusy ? '正在清除占用…' : '⚡ 一键清除占用并启动'}
+                  </button>
+                {/if}
               </div>
             {/if}
 
@@ -805,6 +869,11 @@
                     <div>{isN6 ? `双端口 ${cfg.n2n6.udp_port} & ${cfg.n2n6.udp_port + 1}` : `端口 ${cfg.udp_port}`}</div>
                     <div class="mute" style="font-size:11.5px;margin-top:1px;">{env.port_detail}</div>
                   </div>
+                  {#if !env.port_ok}
+                    <button class="btn btn-sm btn-primary" disabled={portClearBusy} onclick={() => handleClearPortAndStart(false)}>
+                      {portClearBusy ? '清除中…' : '一键清除'}
+                    </button>
+                  {/if}
                 </div>
 
                 <div style="display:flex;gap:9px;align-items:flex-start;">
@@ -1216,7 +1285,14 @@
               <div class="mute" style="font-size:12px;margin:0 0 8px 4px;">关于</div>
               <div class="card" style="padding:16px;display:flex;flex-direction:column;gap:6px;font-size:12.5px;">
                 <div style="font-size:14px;font-weight:600;">{appInfo.name} v{appInfo.version}（双核版）</div>
-                <div class="mute">制作人：<span style="color:var(--fg);">{appInfo.author}</span></div>
+                <div class="mute" style="display:flex;align-items:center;gap:6px;">
+                  <span>制作人：</span>
+                  <button
+                    style="border:none;background:none;padding:0;color:var(--acc);font-weight:600;cursor:pointer;font-family:inherit;font-size:12.5px;"
+                    onclick={() => OpenAuthorGitHub()}
+                    title="点击访问 GitHub 主页"
+                  >{appInfo.author} (GitHub ↗)</button>
+                </div>
                 <div class="mute">标准核心：ntop n2n v{appInfo.v3_version}（静态编译，已合入 CVE-2026-136404 补丁）</div>
                 <div class="mute">增强核心：lucktu n2n6 v{appInfo.n2n6_version}（IPv4/IPv6 双栈 · NAT 探测 · 流量统计）</div>
                 <div class="mute mono" style="font-size:11.5px;user-select:text;">绿色目录：{appInfo.base_dir}</div>
