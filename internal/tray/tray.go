@@ -124,13 +124,14 @@ type Callbacks struct {
 }
 
 type Tray struct {
-	cb   Callbacks
-	mu   sync.Mutex
-	hwnd windows.Handle
-	icon windows.Handle
-	tip  string
-	done chan struct{}
-	once sync.Once
+	cb     Callbacks
+	mu     sync.Mutex
+	hwnd   windows.Handle
+	icon   windows.Handle
+	tip    string
+	closed bool
+	done   chan struct{}
+	once   sync.Once
 }
 
 var (
@@ -164,6 +165,7 @@ func (t *Tray) SetTooltip(tip string) {
 func (t *Tray) Close() {
 	t.once.Do(func() {
 		t.mu.Lock()
+		t.closed = true
 		hwnd := t.hwnd
 		t.mu.Unlock()
 		if hwnd != 0 {
@@ -202,6 +204,14 @@ func (t *Tray) run() {
 	hIcon := createDefaultIcon()
 
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		procDestroyWindow.Call(hwnd)
+		if hIcon != 0 {
+			procDestroyIcon.Call(uintptr(hIcon))
+		}
+		return
+	}
 	t.hwnd = windows.Handle(hwnd)
 	t.icon = hIcon
 	tip := t.tip
@@ -284,10 +294,17 @@ func (t *Tray) showMenu() {
 	appendItem(mfSeparator, 0, "")
 	appendItem(mfString, idExitAll, "全部退出")
 
+	t.mu.Lock()
+	hwnd := t.hwnd
+	t.mu.Unlock()
+	if hwnd == 0 {
+		return
+	}
+
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	procSetForegroundWindow.Call(uintptr(t.hwnd))
-	procTrackPopupMenu.Call(hMenu, tpmRightButton|tpmBottomAlign, uintptr(pt.X), uintptr(pt.Y), 0, uintptr(t.hwnd), 0)
+	procSetForegroundWindow.Call(uintptr(hwnd))
+	procTrackPopupMenu.Call(hMenu, tpmRightButton|tpmBottomAlign, uintptr(pt.X), uintptr(pt.Y), 0, uintptr(hwnd), 0)
 }
 
 func trayWndProc(hwnd windows.Handle, umsg uint32, wParam, lParam uintptr) uintptr {

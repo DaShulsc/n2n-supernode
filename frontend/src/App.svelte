@@ -32,7 +32,7 @@
   let page = $state('dash')
   let appInfo = $state({
     name: 'N2N 超级节点',
-    version: '2.2.0',
+    version: '2.2.1',
     author: 'M_DaShu',
     github_url: 'https://github.com/DaShulsc/n2n-supernode',
     v3_version: '3.1.1',
@@ -374,6 +374,9 @@
       refreshEnv()
     } catch (e) {
       saveErr = String(e)
+      try {
+        cfg = await GetConfig()
+      } catch {}
     }
   }
 
@@ -418,8 +421,12 @@
         status = await GetStatus()
         await refreshEnv()
       }
-    } catch {
+    } catch (e) {
+      const errMsg = typeof e === 'string' ? e : (e && e.message) ? e.message : ''
       status = await GetStatus()
+      if (errMsg && !status.last_error) {
+        status.last_error = errMsg
+      }
       await refreshEnv()
     } finally {
       portClearBusy = false
@@ -962,7 +969,7 @@
                     </tr>
                   </thead>
                   <tbody>
-                    {#each filteredNodes as n}
+                    {#each filteredNodes as n (`n6-${n.macaddr || ''}-${n.ip4addr || ''}-${n.community || ''}`)}
                       <tr>
                         <td class="mono">
                           {#if n.is_relay}
@@ -998,7 +1005,7 @@
                     </tr>
                   </thead>
                   <tbody>
-                    {#each filteredNodes as n}
+                    {#each filteredNodes as n (`v3-${n.macaddr || ''}-${n.ip4addr || ''}-${n.community || ''}`)}
                       <tr>
                         <td><span class="dot" style="background:var(--ok)"></span></td>
                         <td class="mono">{n.ip4addr || '-'}</td>

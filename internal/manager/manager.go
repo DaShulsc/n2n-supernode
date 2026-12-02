@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -71,13 +72,13 @@ type instance struct {
 	startedAt       time.Time
 	cfg             config.Config
 	ports           []int
-	intentionalStop bool
+	intentionalStop atomic.Bool
 }
 
 // Manager controls both n2n v3 and lucktu/n2n6 supernode lifecycles with strict serialization,
 // Job Object containment, orphan cleanup, port release verification, and safe live core switching.
 type Manager struct {
-	opMu    sync.Mutex // serializes Start / Stop / Restart / SwitchCore / Shutdown
+	opMu    sync.Mutex // serializes Start / Stop / Restart / SwitchCore / Shutdown / ClearPortOccupiers
 	stateMu sync.RWMutex
 
 	baseDir  string
@@ -94,6 +95,7 @@ type Manager struct {
 	lastError    string
 	spoofHint    string
 	shuttingDown bool
+	restartGen   uint64
 
 	crashTimes []time.Time
 	onState    func(Status)
@@ -301,11 +303,11 @@ func (m *Manager) CheckEnv() EnvCheck {
 		ec.PortDetail = "被占用: " + strings.Join(conflicts, ", ")
 	}
 
-	// Check orphan supernode.exe processes
+	// Check orphan supernode.exe processes belonging to this application directory
 	procs, _ := winutil.FindProcessesByName("supernode.exe")
 	var orphans []winutil.PortOwner
 	for _, p := range procs {
-		if p.PID != myPID {
+		if p.PID != myPID && winutil.IsPathUnderDir(p.Path, m.baseDir) {
 			orphans = append(orphans, p)
 		}
 	}
@@ -352,7 +354,8 @@ func randomPassword() string {
 	return hex.EncodeToString(b)
 }
 
-// CleanupOrphans terminates any legacy supernode-web.exe watchdog and stray supernode.exe processes not owned by this Manager.
+// CleanupOrphans terminates any legacy supernode-web.exe watchdog and stray supernode.exe processes
+// belonging to this application directory that are not owned by this Manager.
 func (m *Manager) CleanupOrphans() int {
 	m.stateMu.RLock()
 	myPID := uint32(0)
@@ -364,6 +367,9 @@ func (m *Manager) CleanupOrphans() int {
 	killed := 0
 	if legacyWatchdogs, err := winutil.FindProcessesByName("supernode-web.exe"); err == nil {
 		for _, w := range legacyWatchdogs {
+			if !winutil.IsPathUnderDir(w.Path, m.baseDir) {
+				continue
+			}
 			m.log.Warnf("检测到旧版 supernode-web.exe 守护进程 (PID %d)，正在停止以防端口被抢占...", w.PID)
 			if err := winutil.KillPID(w.PID); err == nil {
 				killed++
@@ -376,10 +382,10 @@ func (m *Manager) CleanupOrphans() int {
 		return killed
 	}
 	for _, p := range procs {
-		if p.PID == myPID {
+		if p.PID == myPID || !winutil.IsPathUnderDir(p.Path, m.baseDir) {
 			continue
 		}
-		m.log.Warnf("检测到残留 supernode.exe (PID %d, %s)，正在清理...", p.PID, p.Path)
+		m.log.Warnf("检测到本程序残留 supernode.exe (PID %d, %s)，正在清理...", p.PID, p.Path)
 		if err := winutil.KillPID(p.PID); err == nil {
 			killed++
 			m.log.Infof("已清理残留进程 PID %d", p.PID)
@@ -392,14 +398,18 @@ func (m *Manager) CleanupOrphans() int {
 
 // ClearPortOccupiers forcefully terminates any external processes occupying the required UDP ports
 // (both the main service UDP port(s) and the management UDP port), plus any legacy watchdogs or orphans,
-// and waits until all required UDP ports are completely free.
+// and waits until all required UDP ports are completely free (excluding this Manager's active PID).
 func (m *Manager) ClearPortOccupiers() (int, error) {
-	m.stateMu.RLock()
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.stateMu.Lock()
+	m.restartGen++
 	myPID := uint32(0)
 	if m.cur != nil {
 		myPID = uint32(m.cur.pid)
 	}
-	m.stateMu.RUnlock()
+	m.stateMu.Unlock()
 
 	selfPID := uint32(os.Getpid())
 	cfg := m.store.Get()
@@ -439,8 +449,13 @@ func (m *Manager) ClearPortOccupiers() (int, error) {
 		}
 	}
 
-	if !m.waitPortsFree(ports, 2000*time.Millisecond) {
-		return killed, errors.New("部分端口仍被系统进程占用，请尝试在设置中更换其他 UDP 端口")
+	if !m.waitPortsFreeExcluding(ports, myPID, 2000*time.Millisecond) {
+		msg := "部分端口仍被系统进程占用，请尝试在设置中更换其他 UDP 端口"
+		m.stateMu.Lock()
+		m.lastError = msg
+		m.stateMu.Unlock()
+		m.emitState()
+		return killed, errors.New(msg)
 	}
 
 	m.stateMu.Lock()
@@ -455,12 +470,23 @@ func (m *Manager) ClearPortOccupiers() (int, error) {
 
 // waitPortsFree polls until all given UDP ports have zero bound processes (up to timeout).
 func (m *Manager) waitPortsFree(ports []int, timeout time.Duration) bool {
+	return m.waitPortsFreeExcluding(ports, 0, timeout)
+}
+
+func (m *Manager) waitPortsFreeExcluding(ports []int, excludePID uint32, timeout time.Duration) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		busy := false
 		for _, p := range ports {
-			if owners, err := winutil.FindUDPPids(p); err == nil && len(owners) > 0 {
-				busy = true
+			if owners, err := winutil.FindUDPPids(p); err == nil {
+				for _, o := range owners {
+					if o.PID != 0 && o.PID != excludePID {
+						busy = true
+						break
+					}
+				}
+			}
+			if busy {
 				break
 			}
 		}
@@ -475,6 +501,9 @@ func (m *Manager) waitPortsFree(ports []int, timeout time.Duration) bool {
 func (m *Manager) Start() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.stateMu.Lock()
+	m.restartGen++
+	m.stateMu.Unlock()
 	return m.startLocked()
 }
 
@@ -720,8 +749,9 @@ func (m *Manager) waitProcess(inst *instance) {
 
 	m.stateMu.Lock()
 	isCur := m.cur == inst
-	intentional := inst.intentionalStop
+	intentional := inst.intentionalStop.Load()
 	shutting := m.shuttingDown
+	gen := m.restartGen
 	if isCur {
 		m.cur = nil
 	}
@@ -740,6 +770,7 @@ func (m *Manager) waitProcess(inst *instance) {
 	}
 
 	now := time.Now()
+	m.stateMu.Lock()
 	var recent []time.Time
 	for _, t := range m.crashTimes {
 		if now.Sub(t) < time.Minute {
@@ -748,22 +779,45 @@ func (m *Manager) waitProcess(inst *instance) {
 	}
 	recent = append(recent, now)
 	m.crashTimes = recent
+	crashCount := len(recent)
+	m.stateMu.Unlock()
 
-	if len(recent) > 3 {
+	if crashCount > 3 {
 		msg := "1 分钟内崩溃超过 3 次，已停止自动重启"
 		m.log.Error(msg)
 		m.setState(StateStopped, msg)
 		return
 	}
 
-	m.log.Warnf("2 秒后自动重启 [%s] supernode.exe (第 %d/3 次)...", inst.core, len(recent))
-	time.Sleep(2 * time.Second)
-	_ = m.Start()
+	m.log.Warnf("2 秒后自动重启 [%s] supernode.exe (第 %d/3 次)...", inst.core, crashCount)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		m.stateMu.RLock()
+		aborted := m.shuttingDown || m.restartGen != gen
+		m.stateMu.RUnlock()
+		if aborted {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	m.stateMu.RLock()
+	aborted := m.shuttingDown || m.restartGen != gen || m.state != StateStopped
+	m.stateMu.RUnlock()
+	if aborted {
+		return
+	}
+	_ = m.startLocked()
 }
 
 func (m *Manager) Stop() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.stateMu.Lock()
+	m.restartGen++
+	m.stateMu.Unlock()
 	return m.stopLocked()
 }
 
@@ -777,7 +831,7 @@ func (m *Manager) stopLocked() error {
 		return nil
 	}
 
-	inst.intentionalStop = true
+	inst.intentionalStop.Store(true)
 	m.setState(StateStopping, "")
 	m.log.Infof("正在停止 [%s] supernode.exe (PID %d)...", inst.core, inst.pid)
 
@@ -827,6 +881,9 @@ func (m *Manager) stopLocked() error {
 func (m *Manager) Restart() error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	m.stateMu.Lock()
+	m.restartGen++
+	m.stateMu.Unlock()
 	if err := m.stopLocked(); err != nil {
 		return err
 	}
@@ -845,10 +902,13 @@ func (m *Manager) SwitchCore(targetCore string, onStep func(step int)) (wasRunni
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
-	m.stateMu.RLock()
+	m.stateMu.Lock()
+	m.restartGen++
 	wasRunning = m.state == StateRunning || m.state == StateStarting
 	oldInst := m.cur
-	m.stateMu.RUnlock()
+	m.lastError = ""
+	m.spoofHint = ""
+	m.stateMu.Unlock()
 
 	curCore := m.store.Get().ActiveCore
 	if curCore == targetCore && !wasRunning {
@@ -898,6 +958,7 @@ func (m *Manager) SwitchCore(targetCore string, onStep func(step int)) (wasRunni
 func (m *Manager) Shutdown(onStep func(step int)) {
 	m.stateMu.Lock()
 	m.shuttingDown = true
+	m.restartGen++
 	m.stateMu.Unlock()
 
 	if onStep != nil {

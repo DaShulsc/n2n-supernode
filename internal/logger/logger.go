@@ -71,6 +71,7 @@ type Logger struct {
 	dropped    atomic.Uint64
 	seq        atomic.Uint64
 
+	chMu   sync.RWMutex
 	ch     chan Entry
 	done   chan struct{}
 	closed atomic.Bool
@@ -188,10 +189,12 @@ func (l *Logger) LogRaw(level Level, msg string) {
 }
 
 func (l *Logger) log(level Level, source, msg string) {
-	if l.closed.Load() {
+	if int32(level) < l.minLevel.Load() {
 		return
 	}
-	if int32(level) < l.minLevel.Load() {
+	l.chMu.RLock()
+	if l.closed.Load() {
+		l.chMu.RUnlock()
 		return
 	}
 	e := Entry{
@@ -206,6 +209,7 @@ func (l *Logger) log(level Level, source, msg string) {
 	default:
 		l.dropped.Add(1)
 	}
+	l.chMu.RUnlock()
 }
 
 func (l *Logger) Recent() []Entry {
@@ -220,14 +224,21 @@ func (l *Logger) ClearUI() {
 	l.ringMu.Lock()
 	l.ring = l.ring[:0]
 	l.ringMu.Unlock()
+
+	l.uiMu.Lock()
+	l.uiBatch = l.uiBatch[:0]
+	l.uiMu.Unlock()
 }
 
 // Close flushes all pending log entries to disk and closes the file.
 func (l *Logger) Close() {
+	l.chMu.Lock()
 	if l.closed.Swap(true) {
+		l.chMu.Unlock()
 		return
 	}
 	close(l.ch)
+	l.chMu.Unlock()
 	<-l.done
 }
 

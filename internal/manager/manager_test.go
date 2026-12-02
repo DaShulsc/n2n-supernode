@@ -1,6 +1,7 @@
 package manager_test
 
 import (
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -182,5 +183,30 @@ func TestDualCoreSwitchAndZeroLeaks(t *testing.T) {
 		if o, _ := winutil.FindUDPPids(p); len(o) != 0 {
 			t.Fatalf("expected 0 owners on %d after Stop, got %+v", p, o)
 		}
+	}
+}
+
+func TestFindUDPPidsIPv6(t *testing.T) {
+	conn, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6loopback, Port: 0})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer conn.Close()
+
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	owners, err := winutil.FindUDPPids(port)
+	if err != nil {
+		t.Fatalf("FindUDPPids(%d) error: %v", port, err)
+	}
+	myPID := uint32(os.Getpid())
+	found := false
+	for _, o := range owners {
+		if o.PID == myPID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected FindUDPPids to detect IPv6 UDP listener PID %d on port %d, got %+v", myPID, port, owners)
 	}
 }

@@ -17,6 +17,7 @@ var (
 
 const (
 	afInet             = 2
+	afInet6            = 23
 	udpTableOwnerPID   = 1
 	errorInsufficientB = 122
 )
@@ -27,6 +28,13 @@ type mibUdpRowOwnerPID struct {
 	OwningPID uint32
 }
 
+type mibUdp6RowOwnerPID struct {
+	LocalAddr    [16]byte
+	LocalScopeId uint32
+	LocalPort    uint32
+	OwningPID    uint32
+}
+
 // PortOwner describes a process bound to a UDP port.
 type PortOwner struct {
 	PID  uint32 `json:"pid"`
@@ -34,63 +42,87 @@ type PortOwner struct {
 	Path string `json:"path"`
 }
 
-// FindUDPPids returns all processes currently bound to the given IPv4 UDP port.
+// FindUDPPids returns all processes currently bound to the given UDP port on either IPv4 or IPv6.
 func FindUDPPids(port int) ([]PortOwner, error) {
+	seen := make(map[uint32]bool)
+	var owners []PortOwner
+
+	v4Err := collectUDPPids(afInet, port, seen, &owners)
+	v6Err := collectUDPPids(afInet6, port, seen, &owners)
+	if v4Err != nil && v6Err != nil {
+		return nil, v4Err
+	}
+	return owners, nil
+}
+
+func collectUDPPids(family uint32, port int, seen map[uint32]bool, owners *[]PortOwner) error {
 	var size uint32
 	r, _, _ := procGetExtendedUdpTable.Call(
 		0,
 		uintptr(unsafe.Pointer(&size)),
 		0,
-		afInet,
+		uintptr(family),
 		udpTableOwnerPID,
 		0,
 	)
 	if r != 0 && r != errorInsufficientB {
-		return nil, fmt.Errorf("GetExtendedUdpTable size failed: %d", r)
+		return fmt.Errorf("GetExtendedUdpTable(%d) size failed: %d", family, r)
 	}
 	if size == 0 {
-		return nil, nil
+		return nil
 	}
-	buf := make([]byte, size+64)
+	buf := make([]byte, size+128)
 	size = uint32(len(buf))
 	r, _, _ = procGetExtendedUdpTable.Call(
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(unsafe.Pointer(&size)),
 		0,
-		afInet,
+		uintptr(family),
 		udpTableOwnerPID,
 		0,
 	)
 	if r != 0 {
-		return nil, fmt.Errorf("GetExtendedUdpTable failed: %d", r)
+		return fmt.Errorf("GetExtendedUdpTable(%d) failed: %d", family, r)
 	}
 	count := binary.LittleEndian.Uint32(buf[0:4])
+	addOwner := func(rawPort, pid uint32) {
+		p := int((rawPort&0xff)<<8 | (rawPort>>8)&0xff)
+		if p == port && pid != 0 && !seen[pid] {
+			seen[pid] = true
+			path := QueryProcessPath(pid)
+			name := filepath.Base(path)
+			if path == "" {
+				name = fmt.Sprintf("PID %d", pid)
+			}
+			*owners = append(*owners, PortOwner{
+				PID:  pid,
+				Name: name,
+				Path: path,
+			})
+		}
+	}
+	if family == afInet6 {
+		rowSize := unsafe.Sizeof(mibUdp6RowOwnerPID{})
+		for i := uint32(0); i < count; i++ {
+			off := 4 + uintptr(i)*rowSize
+			if off+rowSize > uintptr(len(buf)) {
+				break
+			}
+			row := (*mibUdp6RowOwnerPID)(unsafe.Pointer(&buf[off]))
+			addOwner(row.LocalPort, row.OwningPID)
+		}
+		return nil
+	}
 	rowSize := unsafe.Sizeof(mibUdpRowOwnerPID{})
-	seen := make(map[uint32]bool)
-	var owners []PortOwner
 	for i := uint32(0); i < count; i++ {
 		off := 4 + uintptr(i)*rowSize
 		if off+rowSize > uintptr(len(buf)) {
 			break
 		}
 		row := (*mibUdpRowOwnerPID)(unsafe.Pointer(&buf[off]))
-		// LocalPort is stored in network byte order in the low 16 bits
-		p := int((row.LocalPort&0xff)<<8 | (row.LocalPort>>8)&0xff)
-		if p == port && row.OwningPID != 0 && !seen[row.OwningPID] {
-			seen[row.OwningPID] = true
-			path := QueryProcessPath(row.OwningPID)
-			name := filepath.Base(path)
-			if path == "" {
-				name = fmt.Sprintf("PID %d", row.OwningPID)
-			}
-			owners = append(owners, PortOwner{
-				PID:  row.OwningPID,
-				Name: name,
-				Path: path,
-			})
-		}
+		addOwner(row.LocalPort, row.OwningPID)
 	}
-	return owners, nil
+	return nil
 }
 
 // FindProcessesByName returns PIDs of all running processes whose exe name matches (case-insensitive).
@@ -151,4 +183,24 @@ func KillPID(pid uint32) error {
 	}
 	_, _ = windows.WaitForSingleObject(h, 3000)
 	return nil
+}
+
+// IsPathUnderDir reports whether procPath resides strictly inside baseDir (case-insensitive on Windows).
+func IsPathUnderDir(procPath, baseDir string) bool {
+	procPath = strings.TrimSpace(procPath)
+	baseDir = strings.TrimSpace(baseDir)
+	if procPath == "" || baseDir == "" {
+		return false
+	}
+	absProc, err1 := filepath.Abs(procPath)
+	absBase, err2 := filepath.Abs(baseDir)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	cleanProc := strings.ToLower(filepath.Clean(absProc))
+	cleanBase := strings.ToLower(filepath.Clean(absBase))
+	if !strings.HasSuffix(cleanBase, string(filepath.Separator)) {
+		cleanBase += string(filepath.Separator)
+	}
+	return strings.HasPrefix(cleanProc, cleanBase)
 }

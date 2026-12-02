@@ -22,7 +22,7 @@ import (
 
 const (
 	AppName    = "N2N 超级节点"
-	AppVersion = "2.2.0"
+	AppVersion = "2.2.1"
 	AppAuthor  = "M_DaShu"
 	GitHubURL  = "https://github.com/DaShulsc/n2n-supernode"
 )
@@ -90,11 +90,12 @@ type App struct {
 	exiting  atomic.Bool
 	exitOnce sync.Once
 
-	mu           sync.RWMutex
-	lastMetrics  MetricsSnapshot
-	prevStats    mgmt.PacketStats
-	prevStatsAt  time.Time
-	hasPrevStats bool
+	mu                sync.RWMutex
+	lastMetrics       MetricsSnapshot
+	metricsFailStreak int
+	prevStats         mgmt.PacketStats
+	prevStatsAt       time.Time
+	hasPrevStats      bool
 }
 
 func resolveBaseDir() string {
@@ -158,6 +159,7 @@ func (a *App) startup(ctx context.Context) {
 		if st.State == manager.StateStopped {
 			a.mu.Lock()
 			a.hasPrevStats = false
+			a.metricsFailStreak = 0
 			a.lastMetrics = MetricsSnapshot{
 				Core:       st.Core,
 				State:      st.State,
@@ -330,17 +332,24 @@ func (a *App) collectMetrics(queryEdges bool) {
 				snap.Total30dGB = n6.Total30dGB
 				snap.NATCounts = n6.NATCounts
 				snap.Errors = n6.Errors
+				a.mu.Lock()
+				a.metricsFailStreak = 0
+				a.mu.Unlock()
 			} else {
-				a.mu.RLock()
-				snap.Nodes = a.lastMetrics.Nodes
-				snap.NodeCount = a.lastMetrics.NodeCount
-				snap.CommCount = a.lastMetrics.CommCount
-				snap.IPv6Count = a.lastMetrics.IPv6Count
-				snap.TotalKBps = a.lastMetrics.TotalKBps
-				snap.Total24hGB = a.lastMetrics.Total24hGB
-				snap.Total30dGB = a.lastMetrics.Total30dGB
-				snap.NATCounts = a.lastMetrics.NATCounts
-				snap.Errors = a.lastMetrics.Errors
+				// Smooth over 1-2 transient timeouts without flicker; clear stale data after >=3 consecutive failures
+				a.mu.Lock()
+				a.metricsFailStreak++
+				if a.metricsFailStreak < 3 && a.lastMetrics.Core == config.CoreN2N6 {
+					snap.Nodes = a.lastMetrics.Nodes
+					snap.NodeCount = a.lastMetrics.NodeCount
+					snap.CommCount = a.lastMetrics.CommCount
+					snap.IPv6Count = a.lastMetrics.IPv6Count
+					snap.TotalKBps = a.lastMetrics.TotalKBps
+					snap.Total24hGB = a.lastMetrics.Total24hGB
+					snap.Total30dGB = a.lastMetrics.Total30dGB
+					snap.NATCounts = a.lastMetrics.NATCounts
+					snap.Errors = a.lastMetrics.Errors
+				}
 				a.mu.Unlock()
 			}
 		} else if cli := a.mgr.MgmtClient(); cli != nil {
@@ -368,12 +377,20 @@ func (a *App) collectMetrics(queryEdges bool) {
 				a.prevStats = ps
 				a.prevStatsAt = now
 				a.hasPrevStats = true
-				if !queryEdges {
+				if !queryEdges && a.lastMetrics.Core == config.CoreV3 {
 					snap.Nodes = a.lastMetrics.Nodes
 					snap.NodeCount = a.lastMetrics.NodeCount
 					snap.CommCount = a.lastMetrics.CommCount
 				}
 				a.mu.Unlock()
+			} else if !queryEdges {
+				a.mu.RLock()
+				if a.lastMetrics.Core == config.CoreV3 {
+					snap.Nodes = a.lastMetrics.Nodes
+					snap.NodeCount = a.lastMetrics.NodeCount
+					snap.CommCount = a.lastMetrics.CommCount
+				}
+				a.mu.RUnlock()
 			}
 
 			if queryEdges {
@@ -396,6 +413,18 @@ func (a *App) collectMetrics(queryEdges bool) {
 					snap.Nodes = nodes
 					snap.NodeCount = len(nodes)
 					snap.CommCount = len(comms)
+					a.mu.Lock()
+					a.metricsFailStreak = 0
+					a.mu.Unlock()
+				} else {
+					a.mu.Lock()
+					a.metricsFailStreak++
+					if a.metricsFailStreak < 3 && a.lastMetrics.Core == config.CoreV3 {
+						snap.Nodes = a.lastMetrics.Nodes
+						snap.NodeCount = a.lastMetrics.NodeCount
+						snap.CommCount = a.lastMetrics.CommCount
+					}
+					a.mu.Unlock()
 				}
 			}
 		}
@@ -497,7 +526,7 @@ func (a *App) ClearPortOccupation() (manager.EnvCheck, error) {
 func (a *App) AllowFirewall() (manager.EnvCheck, error) {
 	cfg := a.store.Get()
 	ports := cfg.ActivePorts()
-	a.log.Infof("正在请求管理员权限添加 [%s] 防火墙放行规则 (UDP %v)...", cfg.ActiveCore, ports)
+	a.log.Infof("正在请求管理员权限添加 [%s] 防火墙放行规则 (UDP/TCP %v)...", cfg.ActiveCore, ports)
 	if err := winutil.AllowFirewallElevated(cfg.ActiveCore, ports, a.mgr.BinaryPath()); err != nil {
 		a.log.Warnf("防火墙放行未完成: %v", err)
 		return a.mgr.CheckEnv(), err
@@ -505,7 +534,7 @@ func (a *App) AllowFirewall() (manager.EnvCheck, error) {
 	time.Sleep(1200 * time.Millisecond)
 	ec := a.mgr.CheckEnv()
 	if ec.FirewallOK {
-		a.log.Infof("防火墙已成功放行 [%s] UDP %v", cfg.ActiveCore, ports)
+		a.log.Infof("防火墙已成功放行 [%s] UDP/TCP %v", cfg.ActiveCore, ports)
 	}
 	return ec, nil
 }

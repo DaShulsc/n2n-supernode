@@ -7,8 +7,8 @@
 **专为 Windows 10 / 11 打造的轻量、高稳定双内核 (`n2n v3.1.1` / `n2n6`) Supernode 桌面服务端管理工具**  
 *Crafted by **[M_DaShu](https://github.com/DaShulsc)** · 推荐搭配姐妹项目 **[🌐 N2N 边缘节点客户端 (n2n-edge)](https://github.com/DaShulsc/n2n-edge)** 配套使用*
 
-[![Version](https://img.shields.io/badge/Version-v2.2.0-5B8CFF?style=flat-square)](https://github.com/DaShulsc/n2n-supernode/releases)
-[![Companion](https://img.shields.io/badge/配套客户端-N2N_边缘节点_v2.1.0-10B981?style=flat-square)](https://github.com/DaShulsc/n2n-edge)
+[![Version](https://img.shields.io/badge/Version-v2.2.1-5B8CFF?style=flat-square)](https://github.com/DaShulsc/n2n-supernode/releases)
+[![Companion](https://img.shields.io/badge/配套客户端-N2N_边缘节点_v2.2.0-10B981?style=flat-square)](https://github.com/DaShulsc/n2n-edge)
 [![Core v3](https://img.shields.io/badge/Core_A-ntop%2Fn2n_v3.1.1-3B82F6?style=flat-square)](https://github.com/ntop/n2n)
 [![Core n2n6](https://img.shields.io/badge/Core_B-lucktu%2Fn2n6_v2.3__7.8-8B5CF6?style=flat-square)](https://github.com/lucktu/n2n6)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10%2F11_x64-0078D6?style=flat-square)](#)
@@ -22,8 +22,8 @@
 
 | 角色 | 项目名称 | 图标配色 | 适用场景与传送门 |
 | :--- | :--- | :--- | :--- |
-| 🖥️ **服务端（本项目）** | **N2N 超级节点** `v2.2.0` | 🟪 **皇家靛蓝紫** | 部署于云服务器或公网主机，提供双核房间中枢、NAT 辅助打洞与中转服务<br/>👉 **[DaShulsc/n2n-supernode](https://github.com/DaShulsc/n2n-supernode)** |
-| 🌐 **客户端（配套推荐）** | **N2N 边缘节点** `v2.1.0` | 🟩 **极光翡翠青** | 玩家与异地办公电脑使用，自带虚拟网卡傻瓜式安装修复与联机工具箱<br/>👉 **[DaShulsc/n2n-edge](https://github.com/DaShulsc/n2n-edge)** |
+| 🖥️ **服务端（本项目）** | **N2N 超级节点** `v2.2.1` | 🟪 **皇家靛蓝紫** | 部署于云服务器或公网主机，提供双核房间中枢、NAT 辅助打洞与中转服务<br/>👉 **[DaShulsc/n2n-supernode](https://github.com/DaShulsc/n2n-supernode)** |
+| 🌐 **客户端（配套推荐）** | **N2N 边缘节点** `v2.2.0` | 🟩 **极光翡翠青** | 玩家与异地办公电脑使用，自带虚拟网卡傻瓜式安装修复与联机工具箱<br/>👉 **[DaShulsc/n2n-edge](https://github.com/DaShulsc/n2n-edge)** |
 
 ---
 
@@ -46,7 +46,7 @@
 
 ---
 
-## ✨ v2.2.0 核心特性
+## ✨ v2.2.1 核心特性
 
 ### ⚡ 1. 60FPS 双内核无缝热切换（零残留保障）
 - **顶部居中弹性胶囊切换器**：任意页面一键切换 `n2n v3` 与 `n2n6`，纯 GPU 硬件加速过渡不掉帧。
@@ -75,7 +75,7 @@
 
 ```text
 N2N超级节点/
-├── N2N超级节点.exe              # 服务端桌面管理主程序 (v2.2.0)
+├── N2N超级节点.exe              # 服务端桌面管理主程序 (v2.2.1)
 ├── bin/
 │   ├── n2n-v3/supernode.exe    # 官方 ntop/n2n v3.1.1（含 CVE-2026-136404 补丁）
 │   └── n2n6/supernode.exe      # lucktu/n2n6 v2.3_7.8（IPv4/IPv6 双栈 + WS 穿透）
@@ -88,7 +88,7 @@ N2N超级节点/
 
 ## 🚀 快速使用
 
-1. 前往 [Releases](https://github.com/DaShulsc/n2n-supernode/releases) 下载最新压缩包 `N2N超级节点-v2.2.0-win64.zip` 并解压到任意目录。
+1. 前往 [Releases](https://github.com/DaShulsc/n2n-supernode/releases) 下载最新压缩包 `N2N超级节点-v2.2.1-win64.zip` 并解压到任意目录。
 2. 双击运行 **`N2N超级节点.exe`**。
 3. 在顶部选择需要开启的内核（**`n2n v3 标准`** 或 **`n2n6 双栈增强`**），按需在 **设置** 中修改端口或接入令牌。
 4. 在 **仪表盘 → 环境自检** 点击 **「一键放行」** 自动配置 Windows 防火墙（云服务器请同步在安全组放行对应端口）。
